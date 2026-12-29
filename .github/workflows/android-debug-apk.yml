@@ -1,0 +1,66 @@
+name: Android Debug APK (sem segredos)
+
+# Compila um APK de depuração instalável sem precisar de keystore nem
+# de nenhum secret do GitHub. Serve como primeiro teste verificável de
+# compilação completa (host + nativo Android) do Ocarina Mobile.
+# Uso: aba Actions do GitHub > este workflow > Run workflow.
+# O APK sai como artefato "ocarina-debug-apk" ao final da execução.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feature/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container:
+      image: djvdw7f2ro/android-builder-soh:v1.0.4
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout (com submódulos)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Escrever local.properties
+        run: |
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > Android/local.properties
+          echo "ndk.dir=${ANDROID_NDK_HOME}" >> Android/local.properties
+
+      - name: Instalar dependências de host
+        run: |
+          apt-get update
+          apt-get install -y $(cat .github/workflows/apt-deps.txt)
+
+      - name: Gerar soh.o2r (assets próprios do SoH)
+        run: |
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux --target GenerateSohOtr --parallel
+          cp soh/soh.o2r Android/app/src/main/assets/soh.o2r
+
+      - name: Compilar APK debug (assinatura de depuração automática)
+        env:
+          GIT_TAG: debug-${{ github.run_number }}
+        run: |
+          cd Android && ./gradlew assembleDebug --stacktrace
+      - name: Preparar artefato
+        run: |
+          APK=$(find Android/app/build/outputs/apk/debug -name 'soh_debug_*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" "ocarina-mobile-debug-${{ github.run_number }}.apk"
+          sha256sum "ocarina-mobile-debug-${{ github.run_number }}.apk" \
+            > "ocarina-mobile-debug-${{ github.run_number }}.apk.sha256"
+          ls -lh ocarina-mobile-debug-*.apk
+      - name: Publicar APK como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocarina-debug-apk
+          path: |
+            ocarina-mobile-debug-*.apk
+            ocarina-mobile-debug-*.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
