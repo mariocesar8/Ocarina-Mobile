@@ -297,3 +297,18 @@ tasks.configureEach { task ->
         task.dependsOn("decodeOcarinaBinaryAssets")
     }
 }
+
+// Ocarina Mobile: diagnostico de CI — imprime a causa da falha do Gradle como
+// anotacao do GitHub Actions (::error::), visivel sem baixar o log completo.
+gradle.buildFinished { result ->
+    if (result.failure != null) {
+        def sb = new StringBuilder()
+        def e = result.failure
+        while (e != null) {
+            sb.append(e.class.name).append(": ").append(String.valueOf(e.message)).append(" <- ")
+            e = e.cause
+        }
+        def msg = sb.toString().take(3000).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        println "::error title=Ocarina Gradle failure::${msg}"
+    }
+}
