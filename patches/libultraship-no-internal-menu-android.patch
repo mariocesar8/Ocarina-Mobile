@@ -1,0 +1,16 @@
+diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
+index 363b40c..d196f40 100644
+--- a/src/ship/window/gui/Gui.cpp
++++ b/src/ship/window/gui/Gui.cpp
+@@ -552,7 +552,10 @@ void Gui::DrawMenu() {
+         Ship::Mobile::ConsumeGamepadBackPress()
+     );
+ 
+-    if (anyMenuKeyPressed) {
++    // OCARINA_MOBILE_NO_INTERNAL_MENU: no Android, as configuracoes vivem no
++    // launcher do Ocarina Mobile. Back/Escape/F1 nunca ABREM o menu interno do
++    // SoH; se ele estiver visivel por algum motivo, a tecla apenas fecha.
++    if (anyMenuKeyPressed && GetMenuOrMenubarVisible()) {
+         if (GetMenu()) {
+             GetMenu()->ToggleVisibility();
+         } else if (GetMenuBar()) {

@@ -58,6 +58,7 @@ graphs/
 .extracted-assets.json
 
 !OTRExporter/assets/**/*.png
+!Android/app/src/main/res/mipmap-*/ic_launcher*.png
 
 # Docs
 !docs/tutorial/

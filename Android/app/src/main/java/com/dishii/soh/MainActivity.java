@@ -36,45 +36,34 @@ import android.widget.TextView;
 import android.util.Log;
 
 import android.view.KeyEvent;
-import android.view.Gravity;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.graphics.Rect;
 import android.graphics.Color;
-import android.view.LayoutInflater;
-import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewTreeObserver;
-import android.widget.ImageView;
-import java.util.Arrays;
 
 import java.util.concurrent.Executors;
 import android.app.AlertDialog;
 
+import android.hardware.input.InputManager;
 import android.view.InputDevice;
 import android.os.Vibrator;
 import android.os.VibrationEffect;
 
 //This class is the main SDLActivity and just sets up a bunch of default files
-public class MainActivity extends SDLActivity{
+public class MainActivity extends SDLActivity implements OcarinaTouchControls.Host {
 
     SharedPreferences preferences;
     private static final CountDownLatch setupLatch = new CountDownLatch(1);
     private volatile boolean mIsAiming = false;
     private static final int COPY_BUFFER_SIZE = 65536;
     private static final int RUMBLE_MAX_DURATION_MS = 5000;
-    private static String currentDataRootPath = "/storage/emulated/0/SOH";
+    private static String currentDataRootPath = "/storage/emulated/0/OcarinaMobile";
     private static final String PREF_DATA_ROOT_PATH = "dataRootPath";
     private static final String PREF_LEGACY_DATA_MIGRATION_COMPLETE = "legacyDataMigrationComplete";
     private static final String PREF_TOUCH_CONTROLS_DISABLED = "touchControlsDisabled";
-    // Legacy key name: true means the touch controls are hidden, not visible.
-    private static final String PREF_TOUCH_CONTROLS_HIDDEN = "controlsVisible";
     private static final String PREF_TOUCH_FACE_BUTTON_LAYOUT = "touchFaceButtonLayout";
     private static final String PREF_TOUCH_LEFT_STICK_FLOATING = "touchLeftStickFloating";
-    private static final int TOUCH_FACE_BUTTON_LAYOUT_ABXY = 0;
-    private static final int TOUCH_FACE_BUTTON_LAYOUT_BAYX = 1;
-    private static final int TOUCH_FACE_BUTTON_LAYOUT_GAMECUBE = 2;
     private static final String SUPPORT_FILES_VERSION_MARKER = ".android_support_files_version";
     // Bump this only when bundled Android support assets or archive layout changes.
     private static final String SUPPORT_FILES_VERSION = "soh-android-support-1";
@@ -85,14 +74,24 @@ public class MainActivity extends SDLActivity{
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        Log.i("SoH", "onCreate start");
+        Log.i("OcarinaMobile", "onCreate start");
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        requestHighestRefreshRateMode();
 
         preferences = getSharedPreferences("com.dishii.soh.prefs", Context.MODE_PRIVATE);
         updateCurrentDataRootPath();
 
-        Log.i("SoH", "hasStoragePermission=" + hasStoragePermission());
+        // Ocarina Mobile: câmera livre (FreeLook) sempre ligada. É o
+        // comportamento pedido para os controles Essencial Hyrule: arrastar
+        // a tela gira a câmera (setCameraState no overlay). O motor traz o
+        // FreeLook desligado por padrão e o menu interno é bloqueado no
+        // Android, então gravamos o CVar aqui a cada abertura. Efeito
+        // colateral assumido: desligar o FreeLook por outro caminho não
+        // persiste entre aberturas do jogo.
+        OcarinaData.setCVarInt(this, "gSettings.FreeLook.Enabled", 1);
+
+        Log.i("OcarinaMobile", "hasStoragePermission=" + hasStoragePermission());
 
         // Check if storage permissions are granted
         if (hasStoragePermission()) {
@@ -101,10 +100,42 @@ public class MainActivity extends SDLActivity{
             requestStoragePermission();
         }
 
-        setupControllerOverlay();
+        setupTouchControls();
         attachController();
 
-        Log.i("SoH", "onCreate complete");
+        Log.i("OcarinaMobile", "onCreate complete");
+    }
+
+    /**
+     * Ocarina Mobile: pede ao Android o modo de tela com a maior taxa de
+     * atualizacao na mesma resolucao (90/120 Hz quando o painel suporta).
+     * Sem isto, o sistema pode manter o painel em 60 Hz e os modos de
+     * 90/120 FPS do launcher nunca aparecem, mesmo com o motor capaz.
+     * E apenas uma preferencia: o Android decide e pode ignorar.
+     */
+    private void requestHighestRefreshRateMode() {
+        try {
+            android.view.Display display = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode current = display.getMode();
+            android.view.Display.Mode best = current;
+            for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && mode.getRefreshRate() > best.getRefreshRate()) {
+                    best = mode;
+                }
+            }
+            if (best.getModeId() != current.getModeId()) {
+                WindowManager.LayoutParams params = getWindow().getAttributes();
+                params.preferredDisplayModeId = best.getModeId();
+                params.preferredRefreshRate = best.getRefreshRate();
+                getWindow().setAttributes(params);
+                Log.i("OcarinaMobile", "Requested display mode " + best.getModeId()
+                        + " at " + best.getRefreshRate() + " Hz");
+            }
+        } catch (Exception e) {
+            Log.w("OcarinaMobile", "Could not request high refresh rate mode", e);
+        }
     }
 
     public static void waitForSetupFromNative() {
@@ -139,8 +170,10 @@ public class MainActivity extends SDLActivity{
         deleteIfExists(new File(targetRootFolder, "oot.otr"));
         deleteIfExists(new File(targetRootFolder, "oot-mq.otr"));
         deleteIfExists(new File(targetRootFolder, "soh.o2r"));
-        deleteIfExists(new File(targetRootFolder, "oot.o2r"));
-        deleteIfExists(new File(targetRootFolder, "oot-mq.o2r"));
+        // Ocarina Mobile: NAO apagar oot.o2r/oot-mq.o2r aqui. Eles sao os dados
+        // extraidos da ROM do usuario; apaga-los forca uma re-extracao completa
+        // (minutos) so porque os arquivos de suporte mudaram. O motor ja valida
+        // a versao do oot.o2r e regenera apenas se o major divergir.
         deleteRecursiveIfExists(new File(targetRootFolder, "assets"));
         deleteIfExists(getSupportFilesMarkerFile(targetRootFolder));
     }
@@ -210,16 +243,15 @@ public class MainActivity extends SDLActivity{
     }
 
     private File getTargetRootFolder() {
-        String configuredPath = preferences.getString(PREF_DATA_ROOT_PATH, null);
-        if (configuredPath == null || configuredPath.isEmpty()) {
-            return getDefaultDataRootFolder();
-        }
-
-        return new File(configuredPath);
+        // Ocarina Mobile: resolve (e migra a pasta antiga "SOH" para
+        // "OcarinaMobile" por rename, se preciso) pela lógica única do
+        // OcarinaData, a mesma usada pelo launcher. O caminho resolvido é o
+        // que o lado nativo recebe via getDataRootPathFromNative().
+        return OcarinaData.resolveDataRoot(this);
     }
 
     private File getDefaultDataRootFolder() {
-        return new File(Environment.getExternalStorageDirectory(), "SOH");
+        return new File(Environment.getExternalStorageDirectory(), OcarinaData.DATA_FOLDER_NAME);
     }
 
     private void updateCurrentDataRootPath() {
@@ -228,9 +260,8 @@ public class MainActivity extends SDLActivity{
     }
 
     private void beginSetupOrChooseDataRoot() {
-        if (!preferences.contains(PREF_DATA_ROOT_PATH)) {
-            preferences.edit().putString(PREF_DATA_ROOT_PATH, getDefaultDataRootFolder().getAbsolutePath()).apply();
-        }
+        // Grava/migra a pasta de dados (SOH -> OcarinaMobile) antes do setup.
+        OcarinaData.resolveDataRoot(this);
         beginSetupIfStorageReady();
     }
 
@@ -262,7 +293,7 @@ public class MainActivity extends SDLActivity{
                     continue;
                 }
 
-                File sdFolder = new File(volumeRoot, "SOH");
+                File sdFolder = new File(volumeRoot, OcarinaData.DATA_FOLDER_NAME);
                 options.put(sdFolder.getAbsolutePath(),
                         new DataRootOption("SD card: " + sdFolder.getAbsolutePath(), sdFolder));
             }
@@ -306,7 +337,7 @@ public class MainActivity extends SDLActivity{
             layout.setPadding(padding, padding, padding, padding);
 
             TextView message = new TextView(this);
-            message.setText("Choose where Ship of Harkinian stores saves, mods, settings, and support files.");
+            message.setText("Choose where Ocarina Mobile stores saves, mods, settings, and support files.");
             message.setTextColor(Color.BLACK);
             layout.addView(message);
 
@@ -335,6 +366,10 @@ public class MainActivity extends SDLActivity{
     }
 
     private void applyDataRootSelection(File targetRootFolder, boolean restartRequired) {
+        // Cartão SD com a pasta antiga "SOH": renomeia para "OcarinaMobile"
+        // no próprio volume antes de adotar (se o rename falhar, usa a
+        // pasta antiga e os dados ficam onde estão).
+        targetRootFolder = OcarinaData.migrateLegacyFolderFor(targetRootFolder);
         File previousRoot = getTargetRootFolder();
         Log.i("setupFiles", "Changing data root from " + previousRoot.getAbsolutePath() +
                 " to " + targetRootFolder.getAbsolutePath());
@@ -362,7 +397,7 @@ public class MainActivity extends SDLActivity{
         if (restartRequired) {
             runOnUiThread(() -> new AlertDialog.Builder(this)
                     .setTitle("Restart Required")
-                    .setMessage("Ship of Harkinian will use the new data folder after restarting. Existing data was copied when needed; the old folder was left in place.")
+                    .setMessage("Ocarina Mobile will use the new data folder after restarting. Existing data was copied when needed; the old folder was left in place.")
                     .setCancelable(false)
                     .setPositiveButton("Close App", (dialog, which) -> finish())
                     .show());
@@ -576,11 +611,14 @@ public class MainActivity extends SDLActivity{
 
         if (!targetRootFolder.exists() || isMissingAssets || isMissingSohOtr) {
             showSetupProgressDialog("Preparing Data Folder",
-                    "Copying required support files. Please keep Ship of Harkinian open; SD cards may take a few minutes.");
+                    "Copying required support files. Please keep Ocarina Mobile open; SD cards may take a few minutes.");
             Executors.newSingleThreadExecutor().execute(() -> setupFilesInBackground(targetRootFolder));
         } else {
-            // No setup needed; but always ensure soh.o2r is present from APK assets
-            if (!sohOtrFile.exists()) {
+            // No setup needed; but always ensure soh.o2r is present from APK assets.
+            // Ocarina Mobile: tambem recopiar quando o APK foi atualizado, senao um
+            // soh.o2r antigo fica na pasta e o motor recusa abrir ("outdated").
+            boolean sohO2rFromOlderApk = preferences.getInt("sohO2rAppVersion", 0) != BuildConfig.VERSION_CODE;
+            if (!sohOtrFile.exists() || sohO2rFromOlderApk) {
                 Executors.newSingleThreadExecutor().execute(() -> {
                     try {
                         try (InputStream in = getAssets().open("soh.o2r");
@@ -591,6 +629,7 @@ public class MainActivity extends SDLActivity{
                                 out.write(buffer, 0, read);
                             }
                         }
+                        preferences.edit().putInt("sohO2rAppVersion", BuildConfig.VERSION_CODE).apply();
                     } catch (IOException e) {
                         // not bundled, nothing to do
                     }
@@ -648,7 +687,7 @@ public class MainActivity extends SDLActivity{
                     out.write(buffer, 0, read);
                 }
             }
-            runOnUiThread(() -> Toast.makeText(this, "soh.o2r copied", Toast.LENGTH_SHORT).show());
+            runOnUiThread(() -> Toast.makeText(this, "Support files copied", Toast.LENGTH_SHORT).show());
         } catch (IOException e) {
             // soh.o2r not bundled in APK assets or copy failed; user must provide their own
         }
@@ -753,7 +792,7 @@ public class MainActivity extends SDLActivity{
                     }
                 } catch (IOException e) {
                     e.printStackTrace();
-                    showSetupFailure("The selected file could not be copied into the SOH folder.");
+                    showSetupFailure("The selected file could not be copied into the OcarinaMobile folder.");
                     return;
                 }
             } else {
@@ -840,7 +879,7 @@ public class MainActivity extends SDLActivity{
     private void showStorageAccessFailure() {
         runOnUiThread(() -> new AlertDialog.Builder(this)
                 .setTitle("Storage Permission Required")
-                .setMessage("The app needs file access to create and update the SOH folder. Please grant storage access and try again.")
+                .setMessage("The app needs file access to create and update the OcarinaMobile folder. Please grant storage access and try again.")
                 .setCancelable(false)
                 .setPositiveButton("Open Settings", (dialog, which) -> requestStoragePermission())
                 .setNegativeButton("Close", (dialog, which) -> finish())
@@ -853,6 +892,9 @@ public class MainActivity extends SDLActivity{
     public native void setButton(int button, boolean value);
     public native void setCameraState(int axis, float value);
     public native void setCameraTouchActive(boolean active);
+    // Legado do overlay antigo (toque disparava item mirando). As
+    // declarações ficam para o registro JNI nativo continuar válido, mas o
+    // caminho foi removido: itens só saem dos botões de item do overlay.
     private native void setItemButtonPulse();
     private native void setItemButtonHeld(boolean held);
 
@@ -864,15 +906,76 @@ public class MainActivity extends SDLActivity{
     // Injects a directional menu nav key: dir 0=up 1=down 2=left 3=right.
     public native void nativeMenuNavKey(int dir, boolean pressed);
 
+    // Mini-painel da engrenagem: volume principal aplicado no motor na
+    // hora e pausa do loop de frames enquanto o painel/editor está aberto.
+    public native void nativeSetMasterVolume(int percent);
+    public native void nativeSetGearPanelPaused(boolean paused);
+
     public void SetFirstPersonAimingActive(boolean active) {
         mIsAiming = active;
+        // Só informativo: o gesto de câmera é o mesmo mirando ou não, e o
+        // arrastar nunca dispara item (itens só nos botões de item).
+        if (touchControls != null) {
+            touchControls.setAiming(active);
+        }
+    }
+
+    /**
+     * Rótulo contextual do botão de ação (DO_ACTION_* do motor), chamado
+     * pelo lado nativo. Delega ao overlay; se ele ainda não existe, guarda
+     * para aplicar na criação.
+     */
+    public void setActionLabelFromNative(int doAction) {
+        pendingActionLabel = doAction;
+        runOnUiThread(() -> {
+            if (touchControls != null) {
+                touchControls.setActionLabel(doAction);
+            }
+        });
     }
 
     @Override
     protected void onPause() {
-        super.onPause();
+        // Solta mira/escudo/botões/analógico/câmera antes de pausar, para
+        // nada ficar preso no motor.
+        if (touchControls != null) {
+            touchControls.releaseAllInputs();
+        }
+        // Libera a espera da pausa da engrenagem para o ciclo de vida do
+        // SDL não travar com o painel aberto; ao voltar, onResume pausa
+        // de novo se o painel/editor continuar aberto.
+        setGearPanelPaused(false);
+        if (perfPanel != null) {
+            perfPanel.onHostPause();
+        }
         setItemButtonHeld(false);
         mIsAiming = false;
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(inputDeviceListener);
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // O usuário pode ter mudado tema/analógico/câmera no launcher.
+        if (touchControls != null) {
+            touchControls.refreshFromPrefs();
+            if (touchControls.isPauseRequested()) {
+                setGearPanelPaused(true);
+            }
+        }
+        if (perfPanel != null) {
+            perfPanel.refreshFromPrefs();
+            perfPanel.onHostResume();
+        }
+        updateGamepadConnected();
     }
 
     @Override
@@ -890,543 +993,177 @@ public class MainActivity extends SDLActivity{
         return super.dispatchKeyEvent(event);
     }
 
-    private Button button1, button2, button3, button4;
-    private Button buttonA, buttonB, buttonX, buttonY;
-    private Button buttonDpadUp, buttonDpadDown, buttonDpadLeft, buttonDpadRight;
-    private Button buttonLB, buttonRB, buttonZL, buttonZR, buttonStart, buttonBack;
-    private Button buttonToggle;
-    private FrameLayout leftJoystick;
-    private ImageView leftJoystickKnob;
-    private View overlayView;
-    private ViewGroup buttonGroup;
-    private int leftStickPointerId = MotionEvent.INVALID_POINTER_ID;
-    private int rightStickPointerId = MotionEvent.INVALID_POINTER_ID;
-    private float leftStickStartX;
-    private float leftStickStartY;
-    private float leftStickFixedX = Float.NaN;
-    private float leftStickFixedY = Float.NaN;
-    private float rightStickStartX;
-    private float rightStickStartY;
-    private boolean touchControlsMenuVisible = false;
+    // ------------------------------------------------ Controles touchscreen
+    // Overlay programático "Essencial Hyrule" (OcarinaTouchControls). O
+    // antigo overlay XML (touchcontrol_overlay) não é mais inflado; o XML e
+    // os drawables foram mantidos no projeto por segurança, sem uso.
 
-    // Function to set up the controller overlay (inflate layout and initialize buttons)
-    private void setupControllerOverlay() {
-        // Inflate the touchcontrol_overlay layout
-        LayoutInflater inflater = (LayoutInflater) getSystemService(LAYOUT_INFLATER_SERVICE);
-        overlayView = inflater.inflate(R.layout.touchcontrol_overlay, null);
+    private OcarinaTouchControls touchControls;
+    private OcarinaPerfPanel perfPanel;
+    private InputManager inputManager;
+    private volatile int pendingActionLabel = 10; // DO_ACTION: Ação
 
-        // Set layout params for overlayView to control positioning and sizing
-        FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-        );
-        overlayView.setLayoutParams(layoutParams);
-        // Add overlay view to the main layout (you may need to add it to a container like FrameLayout)
-        ViewGroup view = (ViewGroup) findViewById(android.R.id.content);
-        view.addView(overlayView);
-        view.setKeepScreenOn(true);
-
-        buttonGroup = overlayView.findViewById(R.id.button_group);
-
-        buttonA = overlayView.findViewById(R.id.buttonA);
-        buttonB = overlayView.findViewById(R.id.buttonB);
-        buttonX = overlayView.findViewById(R.id.buttonX);
-        buttonY = overlayView.findViewById(R.id.buttonY);
-        applyTouchFaceButtonLayout(preferences.getInt(
-                PREF_TOUCH_FACE_BUTTON_LAYOUT, TOUCH_FACE_BUTTON_LAYOUT_ABXY));
-
-        buttonDpadUp = overlayView.findViewById(R.id.buttonDpadUp);
-        buttonDpadDown = overlayView.findViewById(R.id.buttonDpadDown);
-        buttonDpadLeft = overlayView.findViewById(R.id.buttonDpadLeft);
-        buttonDpadRight = overlayView.findViewById(R.id.buttonDpadRight);
-
-        buttonLB = overlayView.findViewById(R.id.buttonLB);
-        buttonRB = overlayView.findViewById(R.id.buttonRB);
-        buttonZL = overlayView.findViewById(R.id.buttonZL);
-        buttonZR = overlayView.findViewById(R.id.buttonZR);
-
-        buttonStart = overlayView.findViewById(R.id.buttonStart);
-        buttonBack = overlayView.findViewById(R.id.buttonBack);
-
-        buttonToggle = overlayView.findViewById(R.id.buttonToggle);
-
-        // Initialize joysticks and joystick knobs from the inflated layout
-        leftJoystick = overlayView.findViewById(R.id.left_joystick);
-        leftJoystickKnob = overlayView.findViewById(R.id.left_joystick_knob);
-
-        FrameLayout leftScreenArea = overlayView.findViewById(R.id.left_screen_area);
-        FrameLayout rightScreenArea = overlayView.findViewById(R.id.right_screen_area);
-
-        setupCButtons(buttonDpadUp, ControllerButtons.BUTTON_DPAD_UP);
-        setupCButtons(buttonDpadDown, ControllerButtons.BUTTON_DPAD_DOWN);
-        setupCButtons(buttonDpadLeft, ControllerButtons.BUTTON_DPAD_LEFT);
-        setupCButtons(buttonDpadRight, ControllerButtons.BUTTON_DPAD_RIGHT);
-
-        addTouchListener(buttonLB, ControllerButtons.BUTTON_LB);
-        addTouchListener(buttonRB, ControllerButtons.BUTTON_RB);
-        addTouchListener(buttonZL, ControllerButtons.AXIS_LT);
-        addTouchListener(buttonZR, ControllerButtons.AXIS_RT);
-
-        addTouchListener(buttonStart, ControllerButtons.BUTTON_START);
-        // BACK uses nativeGamepadBackPressed directly; setButton(BUTTON_BACK) feeds ImGuiKey_GamepadBack, unreliable when SDL Gamepads list is empty.
-        buttonBack.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_DOWN) {
-                nativeGamepadBackPressed();
-            }
-            return true;
-        });
-
-
-        setupFloatingJoystick(leftScreenArea);
-        setupLookAround(rightScreenArea);
-
-        setupToggleButton(buttonToggle,buttonGroup);
-        applyTouchLeftStickMode();
-        applyTouchControlsVisibility();
-
-        // Exclude Back/Start from gesture nav zones (they sit at screen edges in landscape).
-        // Must be called on each button in its own local coordinates.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ViewTreeObserver.OnGlobalLayoutListener gestureListener = new ViewTreeObserver.OnGlobalLayoutListener() {
+    // Gamepad físico: no modo Automático os controles touch somem quando
+    // um gamepad/joystick de verdade está conectado e voltam ao
+    // desconectar. Detecção pelo InputManager do Android (mesma fonte
+    // dos botões físicos que o SDL lê), ignorando dispositivos virtuais.
+    private final InputManager.InputDeviceListener inputDeviceListener =
+            new InputManager.InputDeviceListener() {
                 @Override
-                public void onGlobalLayout() {
-                    overlayView.getViewTreeObserver().removeOnGlobalLayoutListener(this);
-                    Rect selfRect = new Rect(0, 0, buttonBack.getWidth(), buttonBack.getHeight());
-                    buttonBack.setSystemGestureExclusionRects(Arrays.asList(selfRect));
-                    selfRect = new Rect(0, 0, buttonStart.getWidth(), buttonStart.getHeight());
-                    buttonStart.setSystemGestureExclusionRects(Arrays.asList(selfRect));
+                public void onInputDeviceAdded(int deviceId) {
+                    updateGamepadConnected();
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    updateGamepadConnected();
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {
+                    updateGamepadConnected();
                 }
             };
-            overlayView.getViewTreeObserver().addOnGlobalLayoutListener(gestureListener);
-        }
 
+    private void updateGamepadConnected() {
+        boolean connected = false;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device == null || device.isVirtual()) {
+                continue;
+            }
+            int sources = device.getSources();
+            if ((sources & InputDevice.SOURCE_GAMEPAD)
+                            == InputDevice.SOURCE_GAMEPAD
+                    || (sources & InputDevice.SOURCE_JOYSTICK)
+                            == InputDevice.SOURCE_JOYSTICK) {
+                connected = true;
+                break;
+            }
+        }
+        if (touchControls != null) {
+            touchControls.setGamepadConnected(connected);
+        }
     }
 
+    @Override
+    public void setMasterVolumeImmediate(int percent) {
+        try {
+            nativeSetMasterVolume(percent);
+        } catch (UnsatisfiedLinkError e) {
+            // Biblioteca ainda não carregada: o valor já foi persistido
+            // no arquivo de config e vale na abertura.
+        }
+    }
+
+    @Override
+    public void setGearPanelPaused(boolean paused) {
+        try {
+            nativeSetGearPanelPaused(paused);
+        } catch (UnsatisfiedLinkError e) {
+            // Sem motor carregado não há o que pausar.
+        }
+    }
+
+    /**
+     * Voltar ao menu (engrenagem ⚙, já confirmado): abre o launcher e
+     * fecha esta Activity. O onDestroy do SDLActivity envia o quit ao
+     * motor e espera a thread terminar — é o caminho de saída que o
+     * próprio SDL oferece, sem matar o processo. Reabrir o jogo depois
+     * precisa ser confirmado no aparelho (ciclo de vida do SDL).
+     */
+    @Override
+    public void onExitToLauncher() {
+        Intent intent = new Intent(this, LauncherActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+        finish();
+    }
+
+    /**
+     * FPS/tempo de frame reais do motor, reportados pelo lado nativo a
+     * cada ~500ms (quadros apresentados contados no SwapBuffersBegin).
+     */
+    public void onFrameStatsFromNative(float fps, float frameMs) {
+        if (perfPanel != null) {
+            perfPanel.onNativeFrameStats(fps, frameMs);
+        }
+    }
+
+    private void setupTouchControls() {
+        touchControls = new OcarinaTouchControls(this, this);
+        touchControls.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        ViewGroup view = (ViewGroup) findViewById(android.R.id.content);
+        view.addView(touchControls);
+        perfPanel = new OcarinaPerfPanel(this);
+        view.addView(perfPanel);
+        perfPanel.refreshFromPrefs();
+        inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(
+                    inputDeviceListener, null);
+        }
+        updateGamepadConnected();
+        view.setKeepScreenOn(true);
+        touchControls.setActionLabel(pendingActionLabel);
+        touchControls.setAiming(mIsAiming);
+    }
+
+    // Callbacks nativos existentes: assinaturas preservadas (JNI).
+
     public void setTouchControlsDisabledFromNative(boolean disabled) {
-        preferences.edit().putBoolean(PREF_TOUCH_CONTROLS_DISABLED, disabled).apply();
-        runOnUiThread(this::applyTouchControlsVisibility);
+        preferences.edit().putBoolean(PREF_TOUCH_CONTROLS_DISABLED, disabled)
+                .putInt(OcarinaData.PREF_CONTROLS_VISIBILITY, disabled
+                        ? OcarinaData.CONTROLS_VISIBILITY_HIDE
+                        : OcarinaData.CONTROLS_VISIBILITY_AUTO)
+                .apply();
+        runOnUiThread(() -> {
+            if (touchControls != null) {
+                touchControls.setControlsDisabled(disabled);
+            }
+        });
     }
 
     public void setTouchFaceButtonLayoutFromNative(int layout) {
-        int normalizedLayout = layout >= TOUCH_FACE_BUTTON_LAYOUT_ABXY &&
-                layout <= TOUCH_FACE_BUTTON_LAYOUT_GAMECUBE
-                ? layout : TOUCH_FACE_BUTTON_LAYOUT_ABXY;
-        preferences.edit().putInt(PREF_TOUCH_FACE_BUTTON_LAYOUT, normalizedLayout).apply();
-        runOnUiThread(() -> applyTouchFaceButtonLayout(normalizedLayout));
+        // Layout ABXY/BAYX/GameCube não existe mais (botões são funções do
+        // jogo, não um controle desenhado). Aceita e guarda a pref para não
+        // quebrar o JNI nem perder o valor gravado pelo motor.
+        preferences.edit().putInt(PREF_TOUCH_FACE_BUTTON_LAYOUT, layout).apply();
     }
 
     public void setTouchLeftStickFloatingFromNative(boolean floating) {
-        preferences.edit().putBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, floating).apply();
-        runOnUiThread(this::applyTouchLeftStickMode);
+        // Migra para o modo do analógico novo: flutuante -> 0, fixo -> 1.
+        preferences.edit()
+                .putBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, floating)
+                .putInt(OcarinaData.PREF_STICK_MODE, floating
+                        ? OcarinaData.STICK_MODE_FLOATING
+                        : OcarinaData.STICK_MODE_FIXED)
+                .apply();
+        runOnUiThread(() -> {
+            if (touchControls != null) {
+                touchControls.refreshFromPrefs();
+            }
+        });
     }
 
     public void setTouchControlsMenuVisibleFromNative(boolean visible) {
         runOnUiThread(() -> {
-            touchControlsMenuVisible = visible;
-            applyTouchControlsVisibility();
-        });
-    }
-
-    private void applyTouchLeftStickMode() {
-        if (leftJoystick == null) {
-            return;
-        }
-        boolean floating = preferences.getBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, true);
-        if (!floating && !Float.isNaN(leftStickFixedX)) {
-            leftJoystick.setX(leftStickFixedX);
-            leftJoystick.setY(leftStickFixedY);
-            leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f - leftJoystickKnob.getWidth() / 2.0f);
-            leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f - leftJoystickKnob.getHeight() / 2.0f);
-        }
-        leftJoystick.setVisibility(floating ? View.INVISIBLE : View.VISIBLE);
-    }
-
-    private void applyTouchFaceButtonLayout(int layout) {
-        if (buttonA == null || buttonB == null || buttonX == null || buttonY == null) {
-            return;
-        }
-
-        FrameLayout actionButtonCluster = overlayView.findViewById(R.id.action_button_cluster);
-        if (layout == TOUCH_FACE_BUTTON_LAYOUT_GAMECUBE) {
-            setViewSize(actionButtonCluster, 200, 170);
-            configureFaceButton(buttonA, 70, 70, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 20, 0, 0, 20);
-            configureFaceButton(buttonB, 46, 46, Gravity.BOTTOM | Gravity.START, 30, 0, 0, 20);
-            configureFaceButton(buttonX, 46, 46, Gravity.TOP | Gravity.END, 0, 37, 0, 0);
-            configureFaceButton(buttonY, 46, 46, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 15, 0, 0);
-        } else if (layout == TOUCH_FACE_BUTTON_LAYOUT_BAYX) {
-            setViewSize(actionButtonCluster, 132, 132);
-            configureFaceButton(buttonA, 44, 44, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 0, 0, 0);
-            configureFaceButton(buttonB, 44, 44, Gravity.CENTER_VERTICAL | Gravity.END, 0, 0, 0, 0);
-            configureFaceButton(buttonX, 44, 44, Gravity.CENTER_VERTICAL | Gravity.START, 0, 0, 0, 0);
-            configureFaceButton(buttonY, 44, 44, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 0, 0, 0);
-        } else {
-            setViewSize(actionButtonCluster, 132, 132);
-            configureFaceButton(buttonB, 44, 44, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 0, 0, 0);
-            configureFaceButton(buttonA, 44, 44, Gravity.CENTER_VERTICAL | Gravity.END, 0, 0, 0, 0);
-            configureFaceButton(buttonY, 44, 44, Gravity.CENTER_VERTICAL | Gravity.START, 0, 0, 0, 0);
-            configureFaceButton(buttonX, 44, 44, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 0, 0, 0);
-        }
-
-        // Layout selection only moves the buttons. A button displaying a letter must
-        // always emit that same logical SDL button, regardless of its screen position.
-        addTouchListener(buttonA, ControllerButtons.BUTTON_A);
-        addTouchListener(buttonB, ControllerButtons.BUTTON_B);
-        addTouchListener(buttonX, ControllerButtons.BUTTON_X);
-        addTouchListener(buttonY, ControllerButtons.BUTTON_Y);
-    }
-
-    private void configureFaceButton(Button button, int widthDp, int heightDp, int gravity,
-                                     int marginStartDp, int marginTopDp,
-                                     int marginEndDp, int marginBottomDp) {
-        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
-        params.width = dpToPixels(widthDp);
-        params.height = dpToPixels(heightDp);
-        params.gravity = gravity;
-        int marginStart = dpToPixels(marginStartDp);
-        int marginEnd = dpToPixels(marginEndDp);
-        params.setMargins(marginStart, dpToPixels(marginTopDp), marginEnd, dpToPixels(marginBottomDp));
-        params.setMarginStart(marginStart);
-        params.setMarginEnd(marginEnd);
-        button.setLayoutParams(params);
-    }
-
-    private void setViewSize(View view, int widthDp, int heightDp) {
-        ViewGroup.LayoutParams params = view.getLayoutParams();
-        params.width = dpToPixels(widthDp);
-        params.height = dpToPixels(heightDp);
-        view.setLayoutParams(params);
-    }
-
-    private int dpToPixels(float dp) {
-        return Math.round(dp * getResources().getDisplayMetrics().density);
-    }
-
-    private void setTouchButtonPressed(Button button, boolean pressed) {
-        button.setPressed(pressed);
-        float scale = pressed ? 0.92f : 1.0f;
-        button.animate().scaleX(scale).scaleY(scale).setDuration(60).start();
-    }
-
-    private void applyTouchControlsVisibility() {
-        if (overlayView == null) {
-            return;
-        }
-
-        boolean touchControlsDisabled = preferences.getBoolean(PREF_TOUCH_CONTROLS_DISABLED, false);
-        overlayView.setVisibility(touchControlsDisabled ? View.GONE : View.VISIBLE);
-
-        if (buttonGroup != null) {
-            boolean controlsHidden = preferences.getBoolean(PREF_TOUCH_CONTROLS_HIDDEN, false);
-            buttonGroup.setVisibility(controlsHidden ? View.INVISIBLE : View.VISIBLE);
-            if (controlsHidden || touchControlsDisabled || touchControlsMenuVisible) {
-                DisableTouchArea();
-                overlayView.setOnTouchListener(null);
-            } else {
-                EnableTouchArea();
-                overlayView.setOnTouchListener((view, e) -> true);
-            }
-        }
-
-        if (buttonToggle != null) {
-            boolean toggleVisible = preferences.getBoolean("toggleButtonVisible", true);
-            buttonToggle.setVisibility(!touchControlsDisabled && toggleVisible ? View.VISIBLE : View.GONE);
-        }
-    }
-
-    private void setupToggleButton(Button button, ViewGroup uiGroup){
-        button.setOnClickListener(v -> {
-            boolean currentlyHidden = uiGroup.getVisibility() != View.VISIBLE;
-            preferences.edit().putBoolean(PREF_TOUCH_CONTROLS_HIDDEN, !currentlyHidden).apply();
-            applyTouchControlsVisibility();
-        });
-    }
-
-    // Function to set a touch listener for each button
-    private void addTouchListener(Button button, int buttonNum) {
-        // dir>=4: face button nav keys (4=A/select, 5=B/back). -1 = no nav injection.
-        int navDir = (buttonNum == ControllerButtons.BUTTON_A) ? 4
-                   : (buttonNum == ControllerButtons.BUTTON_B) ? 5 : -1;
-        button.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        setButton(buttonNum, true);
-                        if (navDir >= 0) nativeMenuNavKey(navDir, true);
-                        setTouchButtonPressed(button, true);
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        setButton(buttonNum, false);
-                        if (navDir >= 0) nativeMenuNavKey(navDir, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        setButton(buttonNum, false);
-                        if (navDir >= 0) nativeMenuNavKey(navDir, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                }
-                return false;
+            if (touchControls != null) {
+                touchControls.setMenuVisible(visible);
             }
         });
-    }
-
-    private void setupCButtons(Button button, int dpadButton) {
-        button.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        setButton(dpadButton, true);
-                        nativeMenuNavKey(dpadButton - ControllerButtons.BUTTON_DPAD_UP, true);
-                        setTouchButtonPressed(button, true);
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        setButton(dpadButton, false);
-                        nativeMenuNavKey(dpadButton - ControllerButtons.BUTTON_DPAD_UP, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        setButton(dpadButton, false);
-                        nativeMenuNavKey(dpadButton - ControllerButtons.BUTTON_DPAD_UP, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                }
-                return false;
-            }
-        });
-    }
-
-    boolean TouchAreaEnabled = true;
-
-    void DisableTouchArea(){
-        TouchAreaEnabled = false;
-        resetLeftStick();
-        resetRightTouch();
-    }
-    void EnableTouchArea(){
-        TouchAreaEnabled = true;
-        applyTouchLeftStickMode();
     }
 
     void SetToggleButtonVisible(boolean visible) {
         runOnUiThread(() -> {
             preferences.edit().putBoolean("toggleButtonVisible", visible).apply();
-            applyTouchControlsVisibility();
-        });
-    }
-
-    private void setupFloatingJoystick(FrameLayout touchArea) {
-        final float maxRadius = dpToPixels(51);
-        leftJoystick.post(() -> {
-            leftStickFixedX = leftJoystick.getX();
-            leftStickFixedY = leftJoystick.getY();
-            applyTouchLeftStickMode();
-        });
-        touchArea.setOnTouchListener((view, event) -> {
-            if (!TouchAreaEnabled) {
-                return false;
-            }
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    boolean floating = preferences.getBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, true);
-                    if (floating) {
-                        leftStickStartX = event.getX();
-                        leftStickStartY = event.getY();
-                        leftJoystick.setX(leftStickStartX - leftJoystick.getWidth() / 2.0f);
-                        leftJoystick.setY(leftStickStartY - leftJoystick.getHeight() / 2.0f);
-                    } else {
-                        leftStickStartX = leftJoystick.getX() + leftJoystick.getWidth() / 2.0f;
-                        leftStickStartY = leftJoystick.getY() + leftJoystick.getHeight() / 2.0f;
-                    }
-                    leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f - leftJoystickKnob.getWidth() / 2.0f);
-                    leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f - leftJoystickKnob.getHeight() / 2.0f);
-                    leftJoystick.setVisibility(View.VISIBLE);
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    float deltaX = event.getX() - leftStickStartX;
-                    float deltaY = event.getY() - leftStickStartY;
-                    float distance = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-                    if (distance > maxRadius && distance > 0.0f) {
-                        float scale = maxRadius / distance;
-                        deltaX *= scale;
-                        deltaY *= scale;
-                    }
-                    leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f + deltaX -
-                            leftJoystickKnob.getWidth() / 2.0f);
-                    leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f + deltaY -
-                            leftJoystickKnob.getHeight() / 2.0f);
-                    setAxis(ControllerButtons.AXIS_LX, (short) (deltaX / maxRadius * Short.MAX_VALUE));
-                    setAxis(ControllerButtons.AXIS_LY, (short) (deltaY / maxRadius * Short.MAX_VALUE));
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    setAxis(ControllerButtons.AXIS_LX, (short) 0);
-                    setAxis(ControllerButtons.AXIS_LY, (short) 0);
-                    if (preferences.getBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, true)) {
-                        leftJoystick.setVisibility(View.INVISIBLE);
-                    }
-                    return true;
-                default:
-                    return true;
+            if (touchControls != null) {
+                touchControls.setToggleButtonVisible(visible);
             }
         });
-    }
-
-    private void resetLeftStick() {
-        leftStickPointerId = MotionEvent.INVALID_POINTER_ID;
-        setAxis(ControllerButtons.AXIS_LX, (short) 0);
-        setAxis(ControllerButtons.AXIS_LY, (short) 0);
-        leftJoystick.setVisibility(View.INVISIBLE);
-    }
-
-    private void resetRightTouch() {
-        rightStickPointerId = MotionEvent.INVALID_POINTER_ID;
-        setAxis(ControllerButtons.AXIS_RX, (short) 0);
-        setAxis(ControllerButtons.AXIS_RY, (short) 0);
-        setCameraTouchActive(false);
-        setCameraState(0, 0.0f);
-        setCameraState(1, 0.0f);
-        if (mIsAiming) {
-            setItemButtonHeld(false);
-        }
-    }
-
-    private void setupLookAround(FrameLayout rightScreenArea) {
-        rightScreenArea.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                if (!TouchAreaEnabled) {
-                    return false;
-                }
-
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                    case MotionEvent.ACTION_POINTER_DOWN: {
-                        if (rightStickPointerId == MotionEvent.INVALID_POINTER_ID) {
-                            int pointerIndex = event.getActionIndex();
-                            rightStickPointerId = event.getPointerId(pointerIndex);
-                            rightStickStartX = event.getX(pointerIndex);
-                            rightStickStartY = event.getY(pointerIndex);
-                        }
-                        if (mIsAiming) {
-                            setCameraTouchActive(true);
-                            setItemButtonPulse();
-                            setItemButtonHeld(true);
-                        }
-                        return true;
-                    }
-
-                    case MotionEvent.ACTION_MOVE: {
-                        int pointerIndex = event.findPointerIndex(rightStickPointerId);
-                        if (pointerIndex >= 0) {
-                            float deltaX = event.getX(pointerIndex) - rightStickStartX;
-                            float deltaY = event.getY(pointerIndex) - rightStickStartY;
-                            float maxRadius = dpToPixels(51);
-                            float distance = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-                            if (distance > maxRadius && distance > 0.0f) {
-                                float scale = maxRadius / distance;
-                                deltaX *= scale;
-                                deltaY *= scale;
-                            }
-
-                            if (mIsAiming) {
-                                // SOH's item-aiming path also handles the touch-to-fire gesture.
-                                setAxis(ControllerButtons.AXIS_RX, (short) 0);
-                                setAxis(ControllerButtons.AXIS_RY, (short) 0);
-                                setCameraTouchActive(true);
-                                setCameraState(0, deltaX / maxRadius * 170.0f);
-                                setCameraState(1, deltaY / maxRadius * 170.0f);
-                            } else {
-                                // Match 2Ship: use the real virtual right-stick axes so
-                                // controller deadzone, sensitivity, and inversion are shared.
-                                setCameraTouchActive(false);
-                                setCameraState(0, 0.0f);
-                                setCameraState(1, 0.0f);
-                                setAxis(ControllerButtons.AXIS_RX,
-                                        (short) (deltaX / maxRadius * Short.MAX_VALUE));
-                                setAxis(ControllerButtons.AXIS_RY,
-                                        (short) (deltaY / maxRadius * Short.MAX_VALUE));
-                            }
-                        }
-                        return true;
-                    }
-
-                    case MotionEvent.ACTION_POINTER_UP:
-                    case MotionEvent.ACTION_UP:
-                        if (event.getPointerId(event.getActionIndex()) == rightStickPointerId) {
-                            resetRightTouch();
-                        }
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        resetRightTouch();
-                        return true;
-                    default:
-                        return true;
-                }
-            }
-        });
-    }
-
-
-
-
-
-    // Function to set joystick movement with reset to center when not touched
-    private void setupJoystick(FrameLayout joystickLayout, ImageView joystickKnob, boolean isLeft) {
-        joystickLayout.post(() -> {
-            // Calculate the joystick center once, before any events
-            final float joystickCenterX = joystickLayout.getWidth() / 2f;
-            final float joystickCenterY = joystickLayout.getHeight() / 2f;
-
-            joystickLayout.setOnTouchListener(new View.OnTouchListener() {
-                @Override
-                public boolean onTouch(View v, MotionEvent event) {
-                    switch (event.getAction()) {
-                        case MotionEvent.ACTION_DOWN:
-                        case MotionEvent.ACTION_MOVE:
-                            // Calculate the joystick movement and move the knob
-                            float deltaX = event.getX() - joystickCenterX;
-                            float deltaY = event.getY() - joystickCenterY;
-
-                            // Clamp the joystick movement to prevent it from going outside the area
-                            float maxRadius = joystickLayout.getWidth() / 2f - joystickKnob.getWidth() / 2f;
-                            float distance = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-                            if (distance > maxRadius) {
-                                float scale = maxRadius / distance;
-                                deltaX *= scale;
-                                deltaY *= scale;
-                            }
-
-                            joystickKnob.setX(joystickCenterX + deltaX - joystickKnob.getWidth() / 2f);
-                            joystickKnob.setY(joystickCenterY + deltaY - joystickKnob.getHeight() / 2f);
-
-                            // Send joystick values to native C code
-                            short x = (short) (deltaX / maxRadius * Short.MAX_VALUE);
-                            short y = (short) (deltaY / maxRadius * Short.MAX_VALUE);
-
-                            // Send X-axis and Y-axis values
-                            setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX, x); // X-axis
-                            setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY, y); // Y-axis
-                            break;
-
-                        case MotionEvent.ACTION_UP:
-                        case MotionEvent.ACTION_CANCEL:
-                            // Reset joystick knob to the center position (ensure it's placed correctly)
-                            joystickKnob.setX(joystickCenterX - joystickKnob.getWidth() / 2f);
-                            joystickKnob.setY(joystickCenterY - joystickKnob.getHeight() / 2f);
-
-                            // Reset joystick values to 0 when released or canceled
-                            setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX, (short) 0); // X-axis
-                            setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY, (short) 0); // Y-axis
-                            break;
-                    }
-                    return true;
-                }
-            });
-        });
-
-
     }
 
     public void startRumble(int lowIntensity, int highIntensity) {

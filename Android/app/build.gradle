@@ -40,7 +40,10 @@ android {
         debug {
             externalNativeBuild {
                 cmake {
-                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}"
+                    // Ocarina Mobile: o APK debug precisa do motor otimizado.
+                    // Sem isto, o AGP usa CMAKE_BUILD_TYPE=Debug e libultraship/ZAPD/SDL
+                    // compilam em -O0 (sem otimizacao), derrubando FPS e extracao.
+                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}"
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -134,6 +137,72 @@ tasks.register("applyLibultrashipAndroidPatch") {
                         "../patches/libultraship-touch-camera-active.patch"
             }
         }
+
+        // Ocarina Mobile: Back/Escape nao abrem o menu interno do SoH no Android;
+        // as configuracoes vivem no launcher.
+        def guiFile = file("${libultrashipDir}/src/ship/window/gui/Gui.cpp")
+        if (!guiFile.text.contains("OCARINA_MOBILE_NO_INTERNAL_MENU")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-no-internal-menu-android.patch"
+            }
+        }
+
+        // Ocarina Mobile: pedir contexto OpenGL ES 3.0 explicitamente no SDL.
+        def sdlFile = file("${libultrashipDir}/src/fast/backends/gfx_sdl2.cpp")
+        if (!sdlFile.text.contains("OCARINA_MOBILE_GLES3_CONTEXT")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-gles3-context-android.patch"
+            }
+        }
+
+        // Ocarina Mobile: fiacao da opcao Vulkan BETA (enum/selecao/fallback
+        // OpenGL + janela SDL Vulkan). O backend em si vive em ocarina/vulkan/
+        // e so compila com -DOCARINA_ENABLE_VULKAN=ON; sem isso, escolher
+        // Vulkan no launcher cai no OpenGL ES com log, nunca tela preta.
+        def windowFile = file("${libultrashipDir}/include/ship/window/Window.h")
+        if (!windowFile.text.contains("OCARINA_MOBILE_VULKAN_BETA")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-vulkan-beta.patch"
+            }
+        }
+
+        // Ocarina Mobile: botoes de item/ocarina do overlay touch (X/Y/RB/Guide
+        // do joystick virtual) mapeados para os C-buttons, inclusive para quem
+        // ja tem config salva; e o rotulo contextual do botao A (SetDoActionLabel
+        // -> MainActivity.setActionLabelFromNative).
+        def controlDeckFile = file("${libultrashipDir}/src/ship/controller/controldeck/ControlDeck.cpp")
+        if (!controlDeckFile.text.contains("OCARINA_TOUCH_CBUTTONS")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-touch-cbuttons.patch"
+            }
+        }
+        // Ocarina Mobile: FPS/tempo de frame reais do motor para o painel
+        // de desempenho (ReportFrameStats -> onFrameStatsFromNative).
+        if (!sdlFile.text.contains("OCARINA_PERF_STATS")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-perf-stats.patch"
+            }
+        }
+        // Ocarina Mobile: mini-painel da engrenagem pausa o jogo (congela o
+        // loop de frames) e o slider de volume vale na hora (CVar aplicado
+        // na thread do jogo).
+        if (!mobileFile.text.contains("OCARINA_GEAR_PANEL")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-gear-panel.patch"
+            }
+        }
     }
 }
 
@@ -146,4 +215,43 @@ tasks.configureEach { task ->
 }
 
 task prepareKotlinBuildScriptModel {
+}
+
+// Ocarina Mobile: os binarios (video de fundo, icones, fonte do icone) sao
+// versionados tambem em base64 (src/main/b64/**.b64, caminho espelhado) porque
+// o envio ao GitHub disponivel so aceita texto. Esta tarefa decodifica para os
+// destinos reais antes do build e remove os recursos antigos que conflitam
+// (ic_launcher*.webp e drawable/ic_launcher_*.xml, substituidos pelos PNGs).
+tasks.register("decodeOcarinaBinaryAssets") {
+    doLast {
+        def b64Root = file("src/main/b64")
+        if (!b64Root.exists()) return
+        def repoRoot = file("../..").canonicalFile
+        def groups = [:].withDefault { [] }
+        b64Root.eachFileRecurse { f ->
+            def m = (f.name =~ /^(.*\.b64)(\.(\d+))?$/)
+            if (m.matches()) {
+                def rel = b64Root.toPath().relativize(f.toPath()).toString()
+                def base = rel.replaceAll(/\.b64(\.\d+)?$/, "")
+                groups[base] << [part: (m[0][3] ?: "0") as int, file: f]
+            }
+        }
+        groups.each { base, parts ->
+            def dest = new File(repoRoot, base)
+            dest.parentFile.mkdirs()
+            def text = parts.sort { it.part }.collect { it.file.text }.join("")
+            dest.bytes = text.replaceAll("\\s", "").decodeBase64()
+        }
+        // Recursos antigos substituidos pelos PNGs decodificados.
+        fileTree(dir: "src/main/res", include: "mipmap-*/ic_launcher*.webp").each { it.delete() }
+        ["src/main/res/drawable/ic_launcher_background.xml",
+         "src/main/res/drawable/ic_launcher_foreground.xml"].each {
+            def old = file(it); if (old.exists()) old.delete()
+        }
+    }
+}
+tasks.configureEach { task ->
+    if (task.name == "preBuild") {
+        task.dependsOn("decodeOcarinaBinaryAssets")
+    }
 }

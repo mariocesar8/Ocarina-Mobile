@@ -2964,8 +2964,8 @@ s32 func_800314D4(PlayState* play, Actor* actor, Vec3f* arg2, f32 arg3) {
 
 // #region SOH [Enhancements] Allows us to increase the draw and update distance independently,
 // mostly a modified version of the function above and additional tweaks for some specfic actors
-s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW, bool* shouldDraw,
-                                 bool* shouldUpdate) {
+s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW,
+                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling) {
     f32 clampedProjectedW;
 
     // Check if the actor passes its original/vanilla culling requirements
@@ -2980,7 +2980,6 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
         return false;
     }
 
-    s32 multiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
     multiplier = MAX(multiplier, 1);
 
     // Some actors have a really short forward value, so we need to add to it before the multiplier to increase the
@@ -2993,7 +2992,7 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
 
         f32 ratioAdjusted = 1.0f;
 
-        if (CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)) {
+        if (widescreenCulling) {
             f32 originalAspectRatio = 4.0f / 3.0f;
             f32 currentAspectRatio = OTRGetAspectRatio();
             ratioAdjusted = MAX(currentAspectRatio / originalAspectRatio, 1.0f);
@@ -3036,6 +3035,13 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
 }
 // #endregion
 
+s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW, bool* shouldDraw,
+                                 bool* shouldUpdate) {
+    return Ship_CalcShouldDrawAndUpdateEx(play, actor, projectedPos, projectedW, shouldDraw, shouldUpdate,
+                                          CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+                                          CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0));
+}
+
 void func_800315AC(PlayState* play, ActorContext* actorCtx) {
     s32 invisibleActorCounter;
     Actor* invisibleActors[INVISIBLE_ACTOR_MAX];
@@ -3044,6 +3050,12 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
     s32 i;
 
     invisibleActorCounter = 0;
+
+    // Ocarina Mobile: ler as CVars de distancia uma vez por quadro, nao
+    // por ator (cada leitura e uma busca por hash de string; com distancia
+    // aumentada sao centenas de atores x varias buscas x 60-120 quadros/s).
+    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+    s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
 
     OPEN_DISPS(play->state.gfxCtx);
 
@@ -3075,10 +3087,10 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
             bool shipShouldDraw = false;
             bool shipShouldUpdate = false;
             if ((HREG(64) != 1) || ((HREG(65) != -1) && (HREG(65) != HREG(66))) || (HREG(70) == 0)) {
-                if (CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1) > 1 ||
-                    CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)) {
-                    Ship_CalcShouldDrawAndUpdate(play, actor, &actor->projectedPos, actor->projectedW, &shipShouldDraw,
-                                                 &shipShouldUpdate);
+                if (drawDistanceMultiplier > 1 || widescreenCulling) {
+                    Ship_CalcShouldDrawAndUpdateEx(play, actor, &actor->projectedPos, actor->projectedW,
+                                                   &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
+                                                   widescreenCulling);
 
                     if (shipShouldUpdate) {
                         actor->flags |= ACTOR_FLAG_INSIDE_CULLING_VOLUME;

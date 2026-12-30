@@ -1,0 +1,389 @@
+diff --git a/include/ship/window/Window.h b/include/ship/window/Window.h
+index 167e41b..1494a93 100644
+--- a/include/ship/window/Window.h
++++ b/include/ship/window/Window.h
+@@ -11,7 +11,8 @@
+ #include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
+ 
+ namespace Ship {
+-enum class WindowBackend { FAST3D_DXGI_DX11, FAST3D_SDL_OPENGL, FAST3D_SDL_METAL, WINDOW_BACKEND_COUNT };
++// OCARINA_MOBILE_VULKAN_BETA: FAST3D_SDL_VULKAN = id 3 (ids persistidos nao mudam).
++enum class WindowBackend { FAST3D_DXGI_DX11, FAST3D_SDL_OPENGL, FAST3D_SDL_METAL, FAST3D_SDL_VULKAN, WINDOW_BACKEND_COUNT };
+ 
+ struct Coords {
+     int32_t x;
+diff --git a/include/ship/window/gui/Gui.h b/include/ship/window/gui/Gui.h
+index eb12259..c23e509 100644
+--- a/include/ship/window/gui/Gui.h
++++ b/include/ship/window/gui/Gui.h
+@@ -47,6 +47,9 @@ typedef struct {
+             uint32_t Width;
+             uint32_t Height;
+         } Gx2;
++        struct {
++            void* Window; // OCARINA_MOBILE_VULKAN_BETA: SDL_Window* com SDL_WINDOW_VULKAN
++        } Vulkan;
+     };
+ } GuiWindowInitData;
+ 
+diff --git a/src/fast/Fast3dWindow.cpp b/src/fast/Fast3dWindow.cpp
+index da8adcf..37f2a80 100644
+--- a/src/fast/Fast3dWindow.cpp
++++ b/src/fast/Fast3dWindow.cpp
+@@ -12,6 +12,9 @@
+ #include "fast/backends/gfx_direct3d_common.h"
+ #include "fast/backends/gfx_direct3d11.h"
+ #include "fast/backends/gfx_window_manager_api.h"
++#ifdef ENABLE_VULKAN
++#include "gfx_vulkan.h" // OCARINA_MOBILE_VULKAN_BETA (repo principal: ocarina/vulkan/)
++#endif
+ 
+ #include <fstream>
+ 
+@@ -35,6 +38,11 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
+     }
+ #endif
+     AddAvailableWindowBackend(Ship::WindowBackend::FAST3D_SDL_OPENGL);
++#ifdef ENABLE_VULKAN
++    // OCARINA_MOBILE_VULKAN_BETA: so aparece como disponivel se compilado;
++    // sem isto, Window.Backend.Id=3 cai no fallback OpenGL com log (Config.cpp).
++    AddAvailableWindowBackend(Ship::WindowBackend::FAST3D_SDL_VULKAN);
++#endif
+ }
+ 
+ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui)
+@@ -148,6 +156,13 @@ void Fast3dWindow::InitWindowManager() {
+             mRenderingApi = new GfxRenderingAPIMetal();
+             mWindowManagerApi = new GfxWindowBackendSDL2();
+             break;
++#endif
++#ifdef ENABLE_VULKAN
++        case Ship::WindowBackend::FAST3D_SDL_VULKAN:
++            // OCARINA_MOBILE_VULKAN_BETA
++            mRenderingApi = new GfxRenderingAPIVulkan();
++            mWindowManagerApi = new GfxWindowBackendSDL2();
++            break;
+ #endif
+         default:
+             SPDLOG_ERROR("Could not load the correct rendering backend");
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index c121331..a6e9d8a 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -32,9 +32,17 @@
+ #include <SDL2/SDL.h>
+ #define GL_GLEXT_PROTOTYPES 1
+ #include <SDL2/SDL_opengles2.h>
++#ifdef ENABLE_VULKAN
++#include <SDL2/SDL_vulkan.h> // OCARINA_MOBILE_VULKAN_BETA
++#endif
+ #endif
+ 
+ #include "ship/window/gui/Gui.h"
++#ifdef ENABLE_VULKAN
++#include "fast/Fast3dWindow.h" // OCARINA_MOBILE_VULKAN_BETA
++#include "fast/interpreter.h"
++#include "gfx_vulkan.h"
++#endif
+ 
+ #ifdef _WIN32
+ #include <WTypesbase.h>
+@@ -330,8 +338,14 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+ 
+ #if defined(__APPLE__)
+     bool use_opengl = strcmp(gfxApiName, "OpenGL") == 0;
++    constexpr bool use_vulkan = false;
++#elif defined(ENABLE_VULKAN)
++    // OCARINA_MOBILE_VULKAN_BETA: GetName() do backend decide a janela.
++    bool use_vulkan = strcmp(gfxApiName, "Vulkan") == 0;
++    bool use_opengl = !use_vulkan;
+ #else
+     constexpr bool use_opengl = true;
++    constexpr bool use_vulkan = false;
+ #endif
+ 
+     if (use_opengl) {
+@@ -385,6 +399,8 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+ 
+     if (use_opengl) {
+         flags = flags | SDL_WINDOW_OPENGL;
++    } else if (use_vulkan) {
++        flags = flags | SDL_WINDOW_VULKAN; // OCARINA_MOBILE_VULKAN_BETA
+     } else {
+         flags = flags | SDL_WINDOW_METAL;
+     }
+@@ -408,7 +424,16 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+         posY = 100;
+     }
+ 
+-    if (use_opengl) {
++    if (use_vulkan) {
++        // OCARINA_MOBILE_VULKAN_BETA: sem contexto GL/renderer; instance,
++        // surface e device sao criados em GfxRenderingAPIVulkan::VulkanInit
++        // (chamado pelo Gui, padrao MetalInit). Present e da swapchain (fase 2).
++        SDL_Vulkan_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
++        if (startFullScreen) {
++            SetFullscreenImpl(true, false);
++        }
++        window_impl.Vulkan = { mWnd };
++    } else if (use_opengl) {
+         SDL_GL_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
+ 
+         if (startFullScreen) {
+@@ -526,6 +551,13 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
+ }
+ 
+ void GfxWindowBackendSDL2::GetDimensions(uint32_t* width, uint32_t* height, int32_t* posX, int32_t* posY) {
++#ifdef ENABLE_VULKAN
++    if (Ship::Context::GetInstance()->GetWindow()->GetWindowBackend() ==
++        Ship::WindowBackend::FAST3D_SDL_VULKAN) {
++        // OCARINA_MOBILE_VULKAN_BETA: sem contexto GL neste modo.
++        SDL_Vulkan_GetDrawableSize(mWnd, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
++    } else
++#endif
+ #ifdef __APPLE__
+     SDL_GetWindowSize(mWnd, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
+ #else
+@@ -580,6 +612,26 @@ void GfxWindowBackendSDL2::OnMouseButtonUp(int btn) const {
+     }
+ }
+ 
++#ifdef ENABLE_VULKAN
++// OCARINA_MOBILE_VULKAN_BETA (fase 2): backend de renderizacao Vulkan atual,
++// ou nullptr se o backend ativo nao for Vulkan.
++static GfxRenderingAPIVulkan* GetVulkanApi() {
++    auto window = Ship::Context::GetInstance()->GetWindow();
++    if (window == nullptr || window->GetWindowBackend() != Ship::WindowBackend::FAST3D_SDL_VULKAN) {
++        return nullptr;
++    }
++    auto fastWindow = std::dynamic_pointer_cast<Fast3dWindow>(window);
++    if (fastWindow == nullptr) {
++        return nullptr;
++    }
++    auto interpreter = fastWindow->GetInterpreterWeak().lock();
++    if (interpreter == nullptr) {
++        return nullptr;
++    }
++    return static_cast<GfxRenderingAPIVulkan*>(interpreter->GetCurrentRenderingAPI());
++}
++#endif
++
+ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
+     Ship::WindowEvent event_impl;
+     event_impl.Sdl = { &event };
+@@ -603,10 +655,35 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
+             mMouseWheelX = event.wheel.x;
+             mMouseWheelY = event.wheel.y;
+             break;
++#endif
++#ifdef ENABLE_VULKAN
++        // OCARINA_MOBILE_VULKAN_BETA (fase 2): ciclo de vida Android. A
++        // surface nao sobrevive ao background; o backend destroi swapchain+
++        // surface ao sair e recria ao voltar (thread de render; o event
++        // watch do backend tambem sinaliza via flag atomica, pois com
++        // BLOCK_ON_PAUSE estes eventos so sao processados na volta).
++        case SDL_APP_WILLENTERBACKGROUND:
++            if (auto* api = GetVulkanApi()) {
++                api->OnSurfaceLost();
++            }
++            break;
++        case SDL_APP_DIDENTERFOREGROUND:
++            if (auto* api = GetVulkanApi()) {
++                api->OnSurfaceAvailable();
++            }
++            break;
+ #endif
+         case SDL_WINDOWEVENT:
+             switch (event.window.event) {
++                case SDL_WINDOWEVENT_RESIZED:
+                 case SDL_WINDOWEVENT_SIZE_CHANGED:
++#ifdef ENABLE_VULKAN
++                    if (auto* api = GetVulkanApi()) {
++                        SDL_Vulkan_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
++                        api->OnResize(); // recria a swapchain no proximo frame
++                        break;
++                    }
++#endif
+ #ifdef __APPLE__
+                     SDL_GetWindowSize(mWnd, &mWindowWidth, &mWindowHeight);
+ #else
+@@ -706,6 +783,15 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+ }
+ 
+ void GfxWindowBackendSDL2::SwapBuffersBegin() {
++#ifdef ENABLE_VULKAN
++    if (Ship::Context::GetInstance()->GetWindow()->GetWindowBackend() ==
++        Ship::WindowBackend::FAST3D_SDL_VULKAN) {
++        // OCARINA_MOBILE_VULKAN_BETA: present e da swapchain do backend de
++        // renderizacao (fase 2); aqui so o pacing por software.
++        SyncFramerateWithTime();
++        return;
++    }
++#endif
+     bool nextVsyncEnabled = Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1);
+ 
+     if (mVsyncEnabled != nextVsyncEnabled) {
+@@ -751,7 +837,11 @@ bool GfxWindowBackendSDL2::IsRunning() {
+ 
+ void GfxWindowBackendSDL2::Destroy() {
+     // TODO: destroy _any_ resources used by SDL
+-    SDL_GL_DeleteContext(mCtx);
++#ifdef ENABLE_VULKAN
++    if (Ship::Context::GetInstance()->GetWindow()->GetWindowBackend() !=
++        Ship::WindowBackend::FAST3D_SDL_VULKAN)
++#endif
++        SDL_GL_DeleteContext(mCtx);
+     SDL_DestroyWindow(mWnd);
+     SDL_DestroyRenderer(mRenderer);
+     SDL_Quit();
+diff --git a/src/ship/config/Config.cpp b/src/ship/config/Config.cpp
+index 2d28cd0..3e6c98a 100644
+--- a/src/ship/config/Config.cpp
++++ b/src/ship/config/Config.cpp
+@@ -309,9 +309,11 @@ WindowBackend Config::GetWindowBackend() {
+         return static_cast<WindowBackend>(backendId);
+     }
+ 
+-    SPDLOG_TRACE(
+-        "Could not find available WindowBackend matching id from config file ({}). Returning default WindowBackend.",
+-        backendId);
++    if (backendId >= 0) {
++        // OCARINA_MOBILE_VULKAN_BETA: fallback honesto (ex.: Vulkan beta escolhido
++        // no launcher mas nao compilado/disponivel neste aparelho/build).
++        SPDLOG_WARN("WindowBackend id {} indisponivel neste build/aparelho; usando o backend padrao.", backendId);
++    }
+ #ifdef ENABLE_DX11
+     return WindowBackend::FAST3D_DXGI_DX11;
+ #endif
+@@ -336,6 +338,9 @@ void Config::SetWindowBackend(WindowBackend backend) {
+         case WindowBackend::FAST3D_SDL_METAL:
+             SetString("Window.Backend.Name", "Metal");
+             break;
++        case WindowBackend::FAST3D_SDL_VULKAN:
++            SetString("Window.Backend.Name", "Vulkan");
++            break;
+         default:
+             SetString("Window.Backend.Name", "");
+     }
+diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
+index d196f40..d135bcb 100644
+--- a/src/ship/window/gui/Gui.cpp
++++ b/src/ship/window/gui/Gui.cpp
+@@ -34,6 +34,10 @@
+ #include "ship/port/mobile/MobileImpl.h"
+ #endif
+ 
++#ifdef ENABLE_VULKAN
++#include "gfx_vulkan.h" // OCARINA_MOBILE_VULKAN_BETA
++#include <imgui_impl_sdl2.h>
++#endif
+ #ifdef ENABLE_OPENGL
+ #include <imgui_impl_opengl3.h>
+ #include <imgui_impl_sdl2.h>
+@@ -184,6 +188,18 @@ void Gui::ImGuiWMInit() {
+         case WindowBackend::FAST3D_DXGI_DX11:
+             ImGui_ImplWin32_Init(mImpl.Dx11.Window);
+             break;
++#endif
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN:
++            // OCARINA_MOBILE_VULKAN_BETA (fase 2): plataforma SDL2 do ImGui
++            // para Vulkan; o backend de renderizacao inicia em
++            // ImGuiBackendInit via VulkanInit (padrao MetalInit).
++            SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
++            if (Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_ALLOW_BACKGROUND_INPUTS, 1)) {
++                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++            }
++            ImGui_ImplSDL2_InitForVulkan(static_cast<SDL_Window*>(mImpl.Vulkan.Window));
++            break;
+ #endif
+         default:
+             break;
+@@ -209,6 +225,17 @@ void Gui::ShutDownImGui(Ship::Window* window) {
+             ImGui_ImplWin32_Shutdown();
+             ImGui_ImplDX11_Shutdown();
+             break;
++#endif
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: {
++            // OCARINA_MOBILE_VULKAN_BETA (fase 2)
++            if (auto interpreter = mInterpreter.lock()) {
++                auto* api = (Fast::GfxRenderingAPIVulkan*)interpreter->GetCurrentRenderingAPI();
++                api->ImGuiShutdown();
++            }
++            ImGui_ImplSDL2_Shutdown();
++            break;
++        }
+ #endif
+     }
+     ImGui::DestroyContext();
+@@ -238,6 +265,18 @@ void Gui::ImGuiBackendInit() {
+         }
+ #endif
+ 
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: {
++            // OCARINA_MOBILE_VULKAN_BETA (fase 2): cria instance/surface/
++            // device/swapchain reais e inicia o ImGui Vulkan
++            // (imgui_impl_vulkan) dentro do backend.
++            auto* api = (Fast::GfxRenderingAPIVulkan*)mInterpreter.lock()->GetCurrentRenderingAPI();
++            if (!api->VulkanInit(static_cast<SDL_Window*>(mImpl.Vulkan.Window))) {
++                SPDLOG_ERROR("[Vulkan beta] VulkanInit falhou; reinicie com OpenGL ES no launcher.");
++            }
++            break;
++        }
++#endif
+ #ifdef ENABLE_DX11
+         case WindowBackend::FAST3D_DXGI_DX11:
+             ImGui_ImplDX11_Init(static_cast<ID3D11Device*>(mImpl.Dx11.Device),
+@@ -300,6 +339,9 @@ void Gui::HandleWindowEvents(WindowEvent event) {
+     switch (Context::GetInstance()->GetWindow()->GetWindowBackend()) {
+         case WindowBackend::FAST3D_SDL_OPENGL:
+         case WindowBackend::FAST3D_SDL_METAL:
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: // OCARINA_MOBILE_VULKAN_BETA
++#endif
+             ImGui_ImplSDL2_ProcessEvent(static_cast<const SDL_Event*>(event.Sdl.Event));
+ #if defined(__ANDROID__) || defined(__IOS__)
+             Mobile::ImGuiProcessEvent(mImGuiIo->WantTextInput);
+@@ -366,6 +408,14 @@ void Gui::ImGuiBackendNewFrame() {
+             // Metal_NewFrame();
+             break;
+         }
++#endif
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: {
++            // OCARINA_MOBILE_VULKAN_BETA (fase 2)
++            auto* api = (Fast::GfxRenderingAPIVulkan*)mInterpreter.lock()->GetCurrentRenderingAPI();
++            api->ImGuiNewFrame();
++            break;
++        }
+ #endif
+         default:
+             break;
+@@ -376,6 +426,9 @@ void Gui::ImGuiWMNewFrame() {
+     switch (Context::GetInstance()->GetWindow()->GetWindowBackend()) {
+         case WindowBackend::FAST3D_SDL_OPENGL:
+         case WindowBackend::FAST3D_SDL_METAL:
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: // OCARINA_MOBILE_VULKAN_BETA
++#endif
+             ImGui_ImplSDL2_NewFrame();
+             break;
+ #ifdef ENABLE_DX11
+@@ -882,6 +935,15 @@ void Gui::ImGuiRenderDrawData(ImDrawData* data) {
+         case WindowBackend::FAST3D_DXGI_DX11:
+             ImGui_ImplDX11_RenderDrawData(data);
+             break;
++#endif
++#ifdef ENABLE_VULKAN
++        case WindowBackend::FAST3D_SDL_VULKAN: {
++            // OCARINA_MOBILE_VULKAN_BETA (fase 2): desenha no command buffer
++            // do frame (render pass da swapchain aberto no StartFrame).
++            auto* api = (Fast::GfxRenderingAPIVulkan*)mInterpreter.lock()->GetCurrentRenderingAPI();
++            api->ImGuiRenderDrawData(data);
++            break;
++        }
+ #endif
+         default:
+             break;
