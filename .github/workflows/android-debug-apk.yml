@@ -1,27 +1,12 @@
 name: Android Debug APK (sem segredos)
 
-# Compila um APK de depuração instalável sem precisar de keystore nem
-# de nenhum secret do GitHub. Serve como primeiro teste verificável de
-# compilação completa (host + nativo Android) do Ocarina Mobile.
-# Uso: aba Actions do GitHub > este workflow > Run workflow.
-# O APK sai como artefato "ocarina-debug-apk" ao final da execução.
-#
-# Vulkan (MUITO EXPERIMENTAL, OpenGL ES é o padrão estável): desligada por
-# padrão, inclusive nos builds automáticos de push em feature/**. Para
-# compilar COM Vulkan quando autorizado: Run workflow > marcar a opção
-# "vulkan" > Run workflow. Isso passa -PocarinaVulkan=ON ao Gradle, que
-# vira -DOCARINA_ENABLE_VULKAN=ON no CMake; o artefato sai como
-# "ocarina-debug-apk-vulkan" para não confundir com o build OpenGL ES.
-# No aparelho, a Vulkan continua sendo opção no launcher (Configurações >
-# Gráficos), com fallback automático para OpenGL ES se não funcionar.
+# Um aplicativo so: OpenGL ES (padrao estavel) e Vulkan (MUITO
+# EXPERIMENTAL) juntos no mesmo APK. A escolha e feita no launcher
+# (Configuracoes > Graficos); se a Vulkan falhar, volta para OpenGL ES.
+# Um cache so, um artefato so: "ocarina-debug-apk".
 
 on:
   workflow_dispatch:
-    inputs:
-      vulkan:
-        description: 'Compilar com Vulkan MUITO EXPERIMENTAL (OCARINA_ENABLE_VULKAN=ON). Desmarcado = OpenGL ES padrão.'
-        type: boolean
-        default: false
   push:
     branches:
       - 'feature/**'
@@ -50,10 +35,6 @@ jobs:
           apt-get update
           apt-get install -y ccache $(cat .github/workflows/apt-deps.txt)
 
-      # Cache de compilacao: ccache (nativo, seguro por hash de conteudo) +
-      # Gradle. A primeira execucao enche o cache; as seguintes reaproveitam
-      # tudo que nao mudou. Chave unica por execucao para sempre salvar o
-      # cache atualizado; restore-keys reaproveita o cache parcial anterior.
       - name: Restaurar cache (ccache + Gradle)
         uses: actions/cache@v4
         with:
@@ -61,9 +42,8 @@ jobs:
             ~/.ccache
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ocarina-build-${{ inputs.vulkan && 'vulkan' || 'opengl' }}-${{ github.run_id }}
+          key: ocarina-build-${{ github.run_id }}
           restore-keys: |
-            ocarina-build-${{ inputs.vulkan && 'vulkan' || 'opengl' }}-
             ocarina-build-
 
       - name: Configurar ccache
@@ -71,7 +51,6 @@ jobs:
           ccache --set-config=max_size=3G
           ccache --set-config=compression=true
           ccache --zero-stats
-          ccache --show-config | head -5
 
       - name: Gerar soh.o2r (assets próprios do SoH)
         run: |
@@ -79,34 +58,29 @@ jobs:
           cmake --build build-linux --target GenerateSohOtr --parallel
           cp soh/soh.o2r Android/app/src/main/assets/soh.o2r
 
-      - name: Compilar APK debug (assinatura de depuração automática)
+      - name: Compilar APK (OpenGL ES + Vulkan juntos)
         env:
           GIT_TAG: debug-${{ github.run_number }}
-          # Só o Run workflow manual com "vulkan" marcado liga; push = OFF.
-          OCARINA_VULKAN: ${{ inputs.vulkan && 'ON' || 'OFF' }}
         run: |
-          echo "OCARINA_ENABLE_VULKAN=${OCARINA_VULKAN}"
-          cd Android && ./gradlew assembleDebug -PocarinaVulkan=${OCARINA_VULKAN} -PocarinaCcache=ON --stacktrace
+          cd Android && ./gradlew assembleDebug -PocarinaVulkan=ON -PocarinaCcache=ON --stacktrace
 
-      - name: Estatísticas do ccache (prova do ganho)
+      - name: Estatísticas do ccache
         if: always()
         run: ccache --show-stats || true
 
       - name: Preparar artefato
-        env:
-          VULKAN_SUFFIX: ${{ inputs.vulkan && '-vulkan' || '' }}
         run: |
           APK=$(find Android/app/build/outputs/apk/debug -name 'soh_debug_*.apk' | head -1)
           test -n "$APK"
-          cp "$APK" "ocarina-mobile-debug-${{ github.run_number }}${VULKAN_SUFFIX}.apk"
-          sha256sum "ocarina-mobile-debug-${{ github.run_number }}${VULKAN_SUFFIX}.apk" \
-            > "ocarina-mobile-debug-${{ github.run_number }}${VULKAN_SUFFIX}.apk.sha256"
+          cp "$APK" "ocarina-mobile-debug-${{ github.run_number }}.apk"
+          sha256sum "ocarina-mobile-debug-${{ github.run_number }}.apk" \
+            > "ocarina-mobile-debug-${{ github.run_number }}.apk.sha256"
           ls -lh ocarina-mobile-debug-*.apk
 
       - name: Publicar APK como artefato
         uses: actions/upload-artifact@v4
         with:
-          name: ocarina-debug-apk${{ inputs.vulkan && '-vulkan' || '' }}
+          name: ocarina-debug-apk
           path: |
             ocarina-mobile-debug-*.apk
             ocarina-mobile-debug-*.apk.sha256
