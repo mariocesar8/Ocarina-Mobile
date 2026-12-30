@@ -105,12 +105,16 @@ s32 EnWood02_SpawnZoneCheck(EnWood02* this, PlayState* play, Vec3f* pos) {
     SkinMatrix_Vec3fMtxFMultXYZW(&play->viewProjectionMtxF, pos, &this->actor.projectedPos, &this->actor.projectedW);
 
     // #region SOH [Enhancement] Use the extended culling calculation
-    if (CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1) > 1 ||
-        CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)) {
+    // Ocarina Mobile: ler cada CVar uma vez e reaproveitar no calculo
+    // (antes eram 4 buscas por checagem, 5 checagens por arvore-mae).
+    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+    s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
+    if (drawDistanceMultiplier > 1 || widescreenCulling) {
         bool shipShouldDraw = false;
         bool shipShouldUpdate = false;
-        return Ship_CalcShouldDrawAndUpdate(play, &this->actor, &this->actor.projectedPos, this->actor.projectedW,
-                                            &shipShouldDraw, &shipShouldUpdate);
+        return Ship_CalcShouldDrawAndUpdateEx(play, &this->actor, &this->actor.projectedPos, this->actor.projectedW,
+                                              &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
+                                              widescreenCulling);
     }
     // #endregion
 

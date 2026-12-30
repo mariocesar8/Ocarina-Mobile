@@ -1588,6 +1588,13 @@ extern "C" void InitOTR(int argc, char* argv[]) {
         sWasAimingLastFrame = sAimingThisFrame;
         sAimingThisFrame = false;
     });
+    // Ocarina Mobile: rotulo contextual do botao A do overlay touch
+    // ("Abrir", "Falar", ...). O valor cru do DoAction vai para o Java
+    // (MainActivity.setActionLabelFromNative), que traduz para texto;
+    // o cache anti-spam de JNI fica em Ship::Mobile::SetDoActionLabel.
+    GameInteractor::Instance->RegisterGameHook<GameInteractor::OnSetDoAction>([](uint16_t action) {
+        Ship::Mobile::SetDoActionLabel(action);
+    });
 #endif
     SaveManager::Instance = new SaveManager();
 
@@ -1730,6 +1737,15 @@ extern "C" uint64_t GetUnixTimestamp() {
 }
 
 extern "C" void Graph_StartFrame() {
+#ifdef __ANDROID__
+    // Ocarina Mobile: mini-painel da engrenagem (e editor de controles)
+    // pausam o jogo congelando o loop aqui, na fronteira do frame, sem
+    // tocar no estado do jogo — se o jogador já estava no menu de pausa,
+    // fechar o painel não despausa. Também aplica o volume principal
+    // pendente do slider (imediato, na thread do jogo).
+    Ship::Mobile::ApplyPendingMasterVolume();
+    Ship::Mobile::WaitWhileGearPanelPaused();
+#endif
 #ifndef __WIIU__
     using Ship::KbScancode;
     int32_t dwScancode = OTRGlobals::Instance->context->GetWindow()->GetLastScancode();
