@@ -227,7 +227,10 @@ tasks.register("applyLibultrashipAndroidPatch") {
         // C, analogico direito somente camera) com migracao de config antiga
         // e aplicacao imediata das configuracoes do controle no mini-painel.
         // Precisa vir depois do touch-cbuttons (D-pad -> C) e do gear-panel.
-        if (!controlDeckFile.text.contains("OCARINA_GAMEPAD")) {
+        // Marcador e o nome da funcao: o comentario do touch-cbuttons ja
+        // contem "OCARINA_GAMEPAD" no ControlDeck e fazia este patch ser
+        // pulado inteiro (erro ApplyPendingGamepadSettings na beta 0.1).
+        if (!mobileFile.text.contains("ApplyPendingGamepadSettings")) {
             exec {
                 workingDir libultrashipDir
                 commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
