@@ -54,6 +54,13 @@ public class OcarinaPrepareService extends Service {
     private ExecutorService executor;
     private PowerManager.WakeLock wakeLock;
 
+    // Trabalho realmente em execução neste serviço. Separado de `running`
+    // porque start() marca running=true de forma otimista (para a tela
+    // inicial mostrar a barrinha já no redesenho imediato) antes de o
+    // onStartCommand rodar; usar `running` como guarda aqui fazia o
+    // serviço sempre retornar sem preparar/extrair nada.
+    private static volatile boolean workerActive;
+
     public static void startPrepare(Context context) {
         Intent intent = new Intent(context, OcarinaPrepareService.class);
         intent.setAction(ACTION_PREPARE);
@@ -125,9 +132,10 @@ public class OcarinaPrepareService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannel();
         startForeground(NOTIFICATION_ID, buildNotification("Preparando…", 0, true));
-        if (running) {
+        if (workerActive) {
             return START_NOT_STICKY;
         }
+        workerActive = true;
         running = true;
         lastError = null;
         percent = 0;
@@ -233,6 +241,7 @@ public class OcarinaPrepareService extends Service {
     }
 
     private void finish(String error, boolean extract) {
+        workerActive = false;
         running = false;
         lastError = error;
         persistState(error == null ? "done" : "error", extract);
@@ -293,6 +302,7 @@ public class OcarinaPrepareService extends Service {
 
     @Override
     public void onDestroy() {
+        workerActive = false;
         running = false;
         releaseWakeLock();
         super.onDestroy();
