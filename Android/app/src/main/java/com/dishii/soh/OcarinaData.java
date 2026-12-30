@@ -19,7 +19,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.text.SimpleDateFormat;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+import java.io.ByteArrayOutputStream;
 
 /**
  * Ponte entre a interface Ocarina Mobile e os dados reais do motor.
@@ -52,8 +61,6 @@ public final class OcarinaData {
     public static final String PREF_TOUCH_FACE_BUTTON_LAYOUT = "touchFaceButtonLayout";
     public static final String PREF_TOUCH_LEFT_STICK_FLOATING = "touchLeftStickFloating";
     public static final String PREF_BACKGROUND_VIDEO_ENABLED = "backgroundVideoEnabled";
-    /** Repetir o vídeo de fundo em loop (padrão ligado); desligado, toca uma vez. */
-    public static final String PREF_BACKGROUND_VIDEO_LOOP = "backgroundVideoLoop";
     /** Nome da ROM escolhida na pasta raiz (várias podem coexistir). */
     public static final String PREF_ACTIVE_ROM = "ocarinaActiveRom";
     /** Chave liga/desliga de Texturas/Mods (tudo da pasta mods de uma vez). */
@@ -83,8 +90,10 @@ public final class OcarinaData {
     public static final String PREF_STICK_AREA = "ocarinaStickArea";
     /** Sensibilidade da câmera por arrastar, em % (50–200, padrão 100). */
     public static final String PREF_CAMERA_SENSITIVITY = "ocarinaCameraSensitivity";
-    /** Inverter o eixo Y da câmera por arrastar. */
+    /** Inverter o eixo Y da câmera por arrastar (padrão desligado = normal). */
     public static final String PREF_CAMERA_INVERT_Y = "ocarinaCameraInvertY";
+    /** Migração única do inverter de câmera/mira (beta 0.2) já aplicada. */
+    public static final String PREF_CAMERA_INVERT_MIGRATED = "ocarinaCameraInvertMigratedV2";
     /** Abrir o editor de layout ao entrar no jogo (consumida na abertura). */
     public static final String PREF_EDIT_ON_START = "ocarinaEditOnStart";
     /**
@@ -102,6 +111,52 @@ public final class OcarinaData {
     public static final String PREF_PERF_PANEL = "ocarinaPerfPanel";
     /** Resumo da última sessão com painel ligado (para o log exportado). */
     public static final String PREF_PERF_LAST_SESSION = "ocarinaPerfLastSession";
+
+    /**
+     * Migração única (beta 0.2): câmera e mira normais por padrão.
+     *
+     * Antes, o motor trazia FreeLook.InvertYAxis e Controls.InvertAimingYAxis
+     * LIGADOS por padrão (invertido estilo voo/N64) e a compensação do
+     * arrastar touch era ancorada nisso: com "inverter" desligado na tela,
+     * arrastar/empurrar para baixo olhava para cima, e só ligando o
+     * inverter é que normalizava. Agora o padrão dos dois é desligado e
+     * desligado = normal (para baixo olha para baixo) no touch, no
+     * analógico direito e na mira em 1ª pessoa/estilingue.
+     *
+     * Quem já tinha config salva é normalizado uma única vez:
+     * - CVars do inverter de câmera/mira voltam para 0 (desligado), mesmo
+     *   se estavam gravadas em 1 pelo padrão antigo ou por tentativas de
+     *   compensar. Depois da migração, ligar o inverter nas
+     *   configurações volta a inverter de verdade e persiste.
+     * - A pref do inverter touch, se já existia, é invertida: antes
+     *   ligada = comportamento normal (compensação) e desligada =
+     *   invertido; inverter o valor preserva exatamente a sensação que a
+     *   pessoa já tinha, agora com o interruptor dizendo a verdade.
+     *   Quem nunca mexeu (pref ausente) fica no padrão novo: desligado,
+     *   normal.
+     *
+     * Idempotente pela pref PREF_CAMERA_INVERT_MIGRATED; chamada pelo
+     * launcher e pela MainActivity antes de ler as configurações.
+     */
+    public static void migrateCameraInvertOnce(Context context) {
+        SharedPreferences prefs = prefs(context);
+        if (prefs.getBoolean(PREF_CAMERA_INVERT_MIGRATED, false)) {
+            return;
+        }
+        // Se o JSON nao puder ser gravado agora (ex.: sem permissao de
+        // armazenamento ainda), nao marca nem vira a pref: tenta de novo
+        // na proxima abertura, sem aplicar a migracao pela metade.
+        if (!setCVarInt(context, "gSettings.FreeLook.InvertYAxis", 0)
+                || !setCVarInt(context, "gSettings.Controls.InvertAimingYAxis", 0)) {
+            return;
+        }
+        SharedPreferences.Editor editor = prefs.edit();
+        if (prefs.contains(PREF_CAMERA_INVERT_Y)) {
+            editor.putBoolean(PREF_CAMERA_INVERT_Y,
+                    !prefs.getBoolean(PREF_CAMERA_INVERT_Y, false));
+        }
+        editor.putBoolean(PREF_CAMERA_INVERT_MIGRATED, true).apply();
+    }
 
     /**
      * Modo de visibilidade com migração: quem tinha os controles desligados
@@ -361,6 +416,282 @@ public final class OcarinaData {
         return new File(dataRoot(context), CONFIG_FILE_NAME);
     }
 
+    // ---------------------------------------------------------- Saves
+    // O motor guarda os saves em <pasta raiz>/Save/: file1.sav, file2.sav
+    // e file3.sav (os 3 espacos do jogo) mais global.sav (opcoes gerais).
+    // Apesar da extensao, o conteudo e JSON versionado ("version" +
+    // "sections"), o que permite validar um backup antes de importar.
+
+    public static final String[] SAVE_FILE_NAMES = {
+            "file1.sav", "file2.sav", "file3.sav", "global.sav"};
+
+    public static File savesDir(Context context) {
+        return new File(dataRoot(context), "Save");
+    }
+
+    /** Saves existentes agora (na ordem dos espacos do jogo). */
+    public static List<File> listSaveFiles(Context context) {
+        List<File> result = new ArrayList<>();
+        for (String name : SAVE_FILE_NAMES) {
+            File file = new File(savesDir(context), name);
+            if (file.isFile() && file.length() > 0) {
+                result.add(file);
+            }
+        }
+        return result;
+    }
+
+    /** Nome amigavel de um arquivo de save para a tela Arquivos. */
+    public static String saveDisplayName(String fileName) {
+        if ("global.sav".equals(fileName)) {
+            return "Opções gerais (global.sav)";
+        }
+        if (fileName.startsWith("file") && fileName.endsWith(".sav")) {
+            return "Save " + fileName.substring(4, fileName.length() - 4)
+                    + " (" + fileName + ")";
+        }
+        return fileName;
+    }
+
+    private static boolean isSaveFileName(String name) {
+        for (String saveName : SAVE_FILE_NAMES) {
+            if (saveName.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Valida o conteudo de um save (JSON versionado do motor). */
+    private static boolean isValidSaveContent(String name, byte[] content) {
+        try {
+            JSONObject json = new JSONObject(
+                    new String(content, StandardCharsets.UTF_8));
+            if (!json.has("version")) {
+                return false;
+            }
+            // Save de espaco precisa das secoes; o global, so da versao.
+            return "global.sav".equals(name)
+                    || json.optJSONObject("sections") != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void writeZipEntry(ZipOutputStream zip, String entryName,
+                                      byte[] content) throws Exception {
+        zip.putNextEntry(new ZipEntry(entryName));
+        zip.write(content);
+        zip.closeEntry();
+    }
+
+    private static byte[] readAllBytes(InputStream in, long maxBytes)
+            throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[65536];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) > 0) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IllegalStateException("arquivo grande demais");
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] readFileBytes(File file) throws Exception {
+        try (InputStream in = new FileInputStream(file)) {
+            return readAllBytes(in, 64L * 1024 * 1024);
+        }
+    }
+
+    /**
+     * Exporta os saves atuais para o destino escolhido no seletor do
+     * Android, num ZIP com Save/file1.sav etc. Retorna quantos arquivos
+     * entraram, ou -1 se nao havia save / deu erro. Nao apaga nada.
+     */
+    public static int exportSavesToUri(Context context, Uri destination) {
+        List<File> saves = listSaveFiles(context);
+        if (saves.isEmpty()) {
+            return -1;
+        }
+        try (OutputStream raw = context.getContentResolver()
+                .openOutputStream(destination, "wt");
+             ZipOutputStream zip = new ZipOutputStream(raw)) {
+            if (raw == null) {
+                return -1;
+            }
+            StringBuilder manifest = new StringBuilder();
+            manifest.append("Backup de saves do Ocarina Mobile\n");
+            manifest.append("Gerado em ").append(new SimpleDateFormat(
+                    "dd/MM/yyyy HH:mm", Locale.US).format(new Date()))
+                    .append("\n\nArquivos:\n");
+            for (File save : saves) {
+                writeZipEntry(zip, "Save/" + save.getName(),
+                        readFileBytes(save));
+                manifest.append("- Save/").append(save.getName()).append("\n");
+            }
+            manifest.append("\nPara restaurar: Arquivos do jogo > "
+                    + "Importar saves, e escolha este ZIP.\n");
+            writeZipEntry(zip, "LEIA-ME.txt",
+                    manifest.toString().getBytes(StandardCharsets.UTF_8));
+            zip.finish();
+            return saves.size();
+        } catch (Exception e) {
+            Log.w(TAG, "Exportar saves falhou", e);
+            return -1;
+        }
+    }
+
+    /**
+     * Le e valida um backup escolhido, sem tocar em nenhum save atual.
+     * Retorna mapa nome -> conteudo somente com saves conhecidos e
+     * validos, ou null se o arquivo nao for um backup de saves valido.
+     */
+    private static Map<String, byte[]> readSaveBackup(
+            Context context, Uri source) {
+        Map<String, byte[]> result = new LinkedHashMap<>();
+        try (InputStream raw = context.getContentResolver()
+                .openInputStream(source);
+             ZipInputStream zip = new ZipInputStream(raw)) {
+            if (raw == null) {
+                return null;
+            }
+            ZipEntry entry;
+            boolean sawSlotSave = false;
+            while ((entry = zip.getNextEntry()) != null) {
+                String entryName = entry.getName().replace('\\', '/');
+                String base = entryName.substring(
+                        entryName.lastIndexOf('/') + 1);
+                if (entry.isDirectory() || "LEIA-ME.txt".equals(base)
+                        || "manifest.json".equals(base)) {
+                    continue;
+                }
+                // So aceita os saves conhecidos, na raiz ou em Save/.
+                boolean allowedPath = entryName.equals(base)
+                        || entryName.equals("Save/" + base);
+                if (!allowedPath || !isSaveFileName(base)
+                        || result.containsKey(base)) {
+                    return null;
+                }
+                byte[] content = readAllBytes(zip, 16L * 1024 * 1024);
+                if (content.length == 0
+                        || !isValidSaveContent(base, content)) {
+                    return null;
+                }
+                result.put(base, content);
+                if (!"global.sav".equals(base)) {
+                    sawSlotSave = true;
+                }
+            }
+            return sawSlotSave ? result : null;
+        } catch (Exception e) {
+            Log.w(TAG, "Backup de saves invalido", e);
+            return null;
+        }
+    }
+
+    /** Nomes dos saves de um backup valido, ou null se invalido. */
+    public static List<String> inspectSaveBackup(Context context, Uri source) {
+        Map<String, byte[]> backup = readSaveBackup(context, source);
+        return backup == null ? null : new ArrayList<>(backup.keySet());
+    }
+
+    /**
+     * Importa um backup ja validado e confirmado pela pessoa. Antes de
+     * sobrescrever qualquer save, guarda copia dos atuais em
+     * <pasta raiz>/backups/saves-antes-de-importar-<data>.zip. A escrita
+     * e por arquivo temporario + rename; se algo falhar no meio, tenta
+     * restaurar a copia de seguranca. Retorna a pasta da copia feita
+     * (ou "" se nao havia save atual), ou null em caso de erro.
+     */
+    public static String importSaveBackup(Context context, Uri source) {
+        Map<String, byte[]> backup = readSaveBackup(context, source);
+        if (backup == null) {
+            return null;
+        }
+        File dir = savesDir(context);
+        if (!dir.exists() && !dir.mkdirs()) {
+            return null;
+        }
+        // Copia de seguranca dos saves atuais, antes de mexer em nada.
+        String safetyCopy = "";
+        List<File> current = listSaveFiles(context);
+        if (!current.isEmpty()) {
+            File backupsDir = new File(dataRoot(context), "backups");
+            if (!backupsDir.exists() && !backupsDir.mkdirs()) {
+                return null;
+            }
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss",
+                    Locale.US).format(new Date());
+            File safetyFile = new File(backupsDir,
+                    "saves-antes-de-importar-" + stamp + ".zip");
+            try (OutputStream raw = new FileOutputStream(safetyFile);
+                 ZipOutputStream zip = new ZipOutputStream(raw)) {
+                for (File save : current) {
+                    writeZipEntry(zip, "Save/" + save.getName(),
+                            readFileBytes(save));
+                }
+                zip.finish();
+            } catch (Exception e) {
+                Log.w(TAG, "Copia de seguranca dos saves falhou", e);
+                return null;
+            }
+            safetyCopy = safetyFile.getAbsolutePath();
+        }
+        try {
+            for (Map.Entry<String, byte[]> item : backup.entrySet()) {
+                File destination = new File(dir, item.getKey());
+                File temp = new File(dir, item.getKey() + ".importando");
+                try (OutputStream out = new FileOutputStream(temp)) {
+                    out.write(item.getValue());
+                }
+                if (destination.exists() && !destination.delete()) {
+                    temp.delete();
+                    throw new IllegalStateException(
+                            "nao consegui substituir " + item.getKey());
+                }
+                if (!temp.renameTo(destination)) {
+                    temp.delete();
+                    throw new IllegalStateException(
+                            "nao consegui gravar " + item.getKey());
+                }
+            }
+            return safetyCopy;
+        } catch (Exception e) {
+            Log.w(TAG, "Importar saves falhou", e);
+            // Melhor esforco: voltar os saves da copia de seguranca.
+            if (!safetyCopy.isEmpty()) {
+                restoreSafetyCopy(context, new File(safetyCopy));
+            }
+            return null;
+        }
+    }
+
+    private static void restoreSafetyCopy(Context context, File safetyFile) {
+        try (InputStream raw = new FileInputStream(safetyFile);
+             ZipInputStream zip = new ZipInputStream(raw)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String entryName = entry.getName().replace('\\', '/');
+                String base = entryName.substring(
+                        entryName.lastIndexOf('/') + 1);
+                if (!isSaveFileName(base)) {
+                    continue;
+                }
+                byte[] content = readAllBytes(zip, 16L * 1024 * 1024);
+                File destination = new File(savesDir(context), base);
+                try (OutputStream out = new FileOutputStream(destination)) {
+                    out.write(content);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Restaurar copia de seguranca falhou", e);
+        }
+    }
+
     public static boolean hasStoragePermission() {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             return Environment.isExternalStorageManager();
@@ -553,6 +884,118 @@ public final class OcarinaData {
         String name = backendId == BACKEND_VULKAN_BETA ? "Vulkan" : "OpenGL";
         return setConfigIntAndString(context, "Window.Backend.Id", backendId,
                 "Window.Backend.Name", name);
+    }
+
+    // ------------------------------------- Abertura do jogo (um toque só)
+    // O motor lê a configuração uma única vez, na inicialização
+    // (InitOTR/SDL_main). Se o jogo continuar vivo em segundo plano
+    // (MainActivity singleInstance, tarefa retida) e a configuração
+    // gráfica mudar no launcher, trazer a tarefa antiga para a frente
+    // NÃO relê o arquivo: o jogo abre com o valor antigo e a pessoa
+    // precisa fechar e abrir de novo para atualizar. Para um toque só
+    // bastar, o jogo roda em processo próprio (":game", manifesto),
+    // grava um marcador com pid + assinatura gráfica ao abrir e apaga
+    // ao fechar; o launcher compara a assinatura atual com a do jogo
+    // vivo e, se mudou, encerra o processo antigo e abre um novo já
+    // com a configuração nova — sem a pessoa tocar duas vezes.
+    public static final String EXTRA_GRAPHICS_SIGNATURE =
+            "com.dishii.soh.GRAPHICS_SIGNATURE";
+
+    /** Assinatura só das opções gráficas (o resto do arquivo muda
+     *  durante o jogo e não pode forçar reinício). */
+    public static String graphicsSignature(Context context) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("backend=").append(getGraphicsBackend(context));
+        String[] ints = {
+                "gSettings.InterpolationFPS", "gSettings.MatchRefreshRate",
+                "gSettings.MSAAValue", "gSettings.PostFilter",
+                "gSettings.VsyncEnabled",
+                "gSettings.AdvancedResolution.Enabled",
+                "gSettings.AdvancedResolution.IgnoreAspectCorrection",
+                "gEnhancements.DisableDrawDistance",
+                "gEnhancements.DisableKokiriDrawDistance",
+        };
+        for (String name : ints) {
+            sb.append('|').append(name).append('=')
+                    .append(getCVarInt(context, name, Integer.MIN_VALUE));
+        }
+        String[] floats = {
+                "gSettings.InternalResolution",
+                "gSettings.AdvancedResolution.AspectRatioX",
+                "gSettings.AdvancedResolution.AspectRatioY",
+        };
+        for (String name : floats) {
+            sb.append('|').append(name).append('=')
+                    .append(getCVarFloat(context, name, Float.NaN));
+        }
+        return sb.toString();
+    }
+
+    private static File gameMarkerFile(Context context) {
+        return new File(context.getFilesDir(), "game_running.txt");
+    }
+
+    /** Chamado pela MainActivity ao abrir: pid + assinatura gráfica. */
+    public static void writeGameMarker(Context context, String signature) {
+        try (OutputStream out = new FileOutputStream(gameMarkerFile(context))) {
+            String text = android.os.Process.myPid() + "\n"
+                    + (signature == null ? "" : signature) + "\n";
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            // Sem marcador, o launcher só abre o jogo normalmente.
+        }
+    }
+
+    public static void clearGameMarker(Context context) {
+        try {
+            gameMarkerFile(context).delete();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** {pid, assinatura} do jogo vivo, ou null se não há jogo aberto
+     *  (marcador ausente ou pid morto/reaproveitado por outro app). */
+    public static String[] readGameMarker(Context context) {
+        File file = gameMarkerFile(context);
+        if (!file.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(file);
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String pidLine = reader.readLine();
+            String signature = reader.readLine();
+            if (pidLine == null) {
+                return null;
+            }
+            int pid = Integer.parseInt(pidLine.trim());
+            if (!isGameProcessAlive(context, pid)) {
+                return null;
+            }
+            return new String[] { String.valueOf(pid),
+                    signature == null ? "" : signature };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static boolean isGameProcessAlive(Context context, int pid) {
+        if (pid <= 0) {
+            return false;
+        }
+        // /proc/<pid>/cmdline confirma que o pid ainda é o nosso jogo
+        // (e não um pid reaproveitado depois de o sistema matar o jogo).
+        try (InputStream in = new FileInputStream("/proc/" + pid + "/cmdline")) {
+            byte[] buffer = new byte[256];
+            int read = in.read(buffer);
+            if (read <= 0) {
+                return false;
+            }
+            String cmdline = new String(buffer, 0, read, StandardCharsets.UTF_8);
+            return cmdline.contains(context.getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------- Mods

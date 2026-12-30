@@ -1,0 +1,56 @@
+diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
+index 927295f..70f544f 100644
+--- a/src/fast/interpreter.cpp
++++ b/src/fast/interpreter.cpp
+@@ -2138,11 +2138,20 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
+     // orig_size_bytes,
+     //         mRdp->texture_to_load.siz, lrs);
+ 
+-    const std::string& texPath =
+-        mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
+-            ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
+-            : "";
+-    auto maskedTextureIter = mMaskedTextures.find(texPath);
++    // OCARINA_MASKED_TEXTURE_FASTPATH: textura mascarada/blended so
++    // existe em poucos momentos (ex.: lava do King Dodongo). Sem nenhuma
++    // registrada, pular a copia do caminho da textura e a busca na
++    // arvore a cada comando de carregar textura da display list (isso
++    // roda a cada quadro de tela, para cada ator desenhado; com
++    // distancia de renderizacao maior, sao muito mais comandos).
++    auto maskedTextureIter = mMaskedTextures.end();
++    if (!mMaskedTextures.empty()) {
++        const std::string texPath =
++            mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
++                ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
++                : "";
++        maskedTextureIter = mMaskedTextures.find(texPath);
++    }
+     if (maskedTextureIter != mMaskedTextures.end()) {
+         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = true;
+         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].blended =
+@@ -2208,11 +2217,20 @@ void Interpreter::GfxDpLoadTile(uint8_t tile, uint32_t uls, uint32_t ult, uint32
+     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
+     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr = mRdp->texture_to_load.addr + start_offset_bytes;
+ 
+-    const std::string& texPath =
+-        mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
+-            ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
+-            : "";
+-    auto maskedTextureIter = mMaskedTextures.find(texPath);
++    // OCARINA_MASKED_TEXTURE_FASTPATH: textura mascarada/blended so
++    // existe em poucos momentos (ex.: lava do King Dodongo). Sem nenhuma
++    // registrada, pular a copia do caminho da textura e a busca na
++    // arvore a cada comando de carregar textura da display list (isso
++    // roda a cada quadro de tela, para cada ator desenhado; com
++    // distancia de renderizacao maior, sao muito mais comandos).
++    auto maskedTextureIter = mMaskedTextures.end();
++    if (!mMaskedTextures.empty()) {
++        const std::string texPath =
++            mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
++                ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
++                : "";
++        maskedTextureIter = mMaskedTextures.find(texPath);
++    }
+     if (maskedTextureIter != mMaskedTextures.end()) {
+         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = true;
+         mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].blended =

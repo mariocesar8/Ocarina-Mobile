@@ -585,6 +585,9 @@ public class OcarinaTouchControls extends FrameLayout {
     private float stickAreaFrac = 0.34f;
     private int cameraSensitivity = 100;
     private boolean cameraInvertY = false;
+    // Pref crua do inverter touch, sem compensacao: e ela que vale ao
+    // mirar em 1a pessoa (ver ROLE_CAMERA).
+    private boolean cameraInvertYPref = false;
     // Compensação do arrastar touch quando o inverter da câmera do
     // controle físico (FreeLook) muda: o motor soma touch+stick antes de
     // inverter, então sem compensar o arrastar viraria junto. Com a
@@ -716,12 +719,18 @@ public class OcarinaTouchControls extends FrameLayout {
                 prefs.getInt(OcarinaData.PREF_CAMERA_SENSITIVITY, 100), 50, 200);
         // Inverter Y do arrastar: pref do touch combinada com o inverter
         // da câmera do controle físico (FreeLook.InvertYAxis, padrão
-        // ligado no motor). Se o físico desligar o inverter, o Java
-        // nega o dy uma vez a mais e o arrastar continua igual.
+        // DESLIGADO desde a beta 0.2: arrastar/analógico para baixo olha
+        // para baixo). O motor soma touch+stick antes de aplicar o
+        // inverter do físico, então o Java nega o dy quando o físico
+        // está invertido para o arrastar NÃO mudar junto: inverter no
+        // controle físico só afeta o analógico, e inverter no touch só
+        // afeta o arrastar. (Antes a fórmula era ^ !gamepadInvertY,
+        // ancorada no padrão invertido do motor: com tudo desligado o
+        // arrastar para baixo olhava para cima.)
         boolean gamepadInvertY = OcarinaData.getCVarInt(getContext(),
-                "gSettings.FreeLook.InvertYAxis", 1) != 0;
-        cameraInvertY = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false)
-                ^ !gamepadInvertY;
+                "gSettings.FreeLook.InvertYAxis", 0) != 0;
+        cameraInvertYPref = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false);
+        cameraInvertY = cameraInvertYPref ^ gamepadInvertY;
         touchInvertXCompensation = OcarinaData.getCVarInt(getContext(),
                 "gSettings.FreeLook.InvertXAxis", 0) != 0;
         visibilityMode = OcarinaData.getControlsVisibilityMode(getContext());
@@ -1505,9 +1514,19 @@ public class OcarinaTouchControls extends FrameLayout {
                 float factor = 12f * cameraSensitivity / 100f;
                 float dxDp = dx / density;
                 float dyDp = dy / density;
+                // Mirando em 1a pessoa/estilingue, o motor aplica o
+                // inverter da MIRA (Controls.InvertAiming{X,Y}Axis) sobre
+                // o delta touch, nao o do FreeLook. Entao a compensacao
+                // do FreeLook nao pode entrar aqui, senao ligar o
+                // inverter da camera do fisico viraria a mira touch junto
+                // (e vice-versa). Mirando vale a pref crua do touch:
+                // desligada + inverter da mira desligado = arrastar para
+                // baixo olha para baixo, igual ao analogico direito.
+                boolean invertY = aiming ? cameraInvertYPref : cameraInvertY;
+                boolean invertXCompensation = !aiming && touchInvertXCompensation;
                 host.setCameraState(0,
-                        (touchInvertXCompensation ? -dxDp : dxDp) * factor);
-                host.setCameraState(1, (cameraInvertY ? -dyDp : dyDp) * factor);
+                        (invertXCompensation ? -dxDp : dxDp) * factor);
+                host.setCameraState(1, (invertY ? -dyDp : dyDp) * factor);
                 break;
             }
             case ROLE_EDIT_DRAG: {

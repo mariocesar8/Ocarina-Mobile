@@ -269,14 +269,26 @@ void ObjMure_CheckChildren(ObjMure* this, PlayState* play) {
     }
 }
 
+// Ocarina Mobile: multiplicador de distancia lido 1 vez por quadro de
+// logica para todos os grupos (busca por hash de string por grupo por
+// quadro era desperdicio; a opcao so muda no launcher).
+static s32 ObjMure_DrawDistanceMultiplier(PlayState* play) {
+    static u32 sCachedFrame = 0xFFFFFFFF;
+    static s32 sCachedMultiplier = 1;
+    if (sCachedFrame != play->gameplayFrames) {
+        sCachedFrame = play->gameplayFrames;
+        sCachedMultiplier = MAX(CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1), 1);
+    }
+    return sCachedMultiplier;
+}
+
 void ObjMure_InitialAction(ObjMure* this, PlayState* play) {
     this->actionFunc = ObjMure_CulledState;
 }
 
 void ObjMure_CulledState(ObjMure* this, PlayState* play) {
     // #region SOH [Enhancements] Extended draw distance
-    s32 distanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
-    distanceMultiplier = MAX(distanceMultiplier, 1);
+    s32 distanceMultiplier = ObjMure_DrawDistanceMultiplier(play);
 
     if (fabsf(this->actor.projectedPos.z) < sZClip[this->type] * distanceMultiplier) {
         // #endregion
@@ -404,8 +416,7 @@ void ObjMure_ActiveState(ObjMure* this, PlayState* play) {
     ObjMure_CheckChildren(this, play);
 
     // #region SOH [Enhancements] Extended draw distance
-    s32 distanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
-    distanceMultiplier = MAX(distanceMultiplier, 1);
+    s32 distanceMultiplier = ObjMure_DrawDistanceMultiplier(play);
 
     if ((sZClip[this->type] + 40.0f) * distanceMultiplier <= fabsf(this->actor.projectedPos.z)) {
         // #endregion

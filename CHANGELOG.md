@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.2.0-beta — segunda beta (2026-12-30)
+
+Correções a partir do teste da beta 0.1 no aparelho (Galaxy S20 FE).
+Build de teste: ainda não é lançamento.
+
+### Correções e mudanças
+
+- **Interface adaptativa de verdade**: a escala agora é pela altura
+  disponível da janela e vale para tudo (texto, botões, cartões e
+  espaçamentos), na tela inicial e nas Configurações. No S20 FE em
+  paisagem a tela inicial cabe inteira sem rolar e sem cortar embaixo,
+  com o mesmo desenho Liquid Glass, proporcional à tela.
+- **Retângulo branco no topo dos cartões removido**: era a borda/realce
+  do vidro crescendo sem limite em cartão alto (visto em Jogabilidade).
+- **Upscale removido**: saiu a opção do launcher e o modo no motor.
+  Anti-aliasing continua Off/FXAA/MSAA 2x/MSAA 4x; quem tinha o upscale
+  ligado volta para desligado automaticamente.
+- **Vídeo de fundo só ligado/desligado**: saiu a opção "em loop";
+  ligado, o vídeo sempre repete.
+- **Ordem das Configurações**: Gráficos (com VSync e painel de
+  desempenho junto) → Controles → Jogabilidade → Volume → Exportar log
+  por último.
+- **Câmera e mira normais por padrão**: com "inverter" desligado,
+  arrastar/analógico para baixo olha para baixo (antes era o contrário
+  e só ligando o inverter normalizava), no touch e no controle físico,
+  inclusive mirando em primeira pessoa/estilingue. Quem tinha o
+  inverter ligado para compensar mantém a sensação, com o interruptor
+  agora dizendo a verdade; ligar o inverter inverte de verdade.
+- **Slowdown na Vila dos Kokiri com distância 2x/3x/5x**: corrigido um
+  ciclo de nasce/morre das árvores/arbustos da zona estendida (a mãe
+  renascia o filho a cada poucos quadros, com custo de CPU puro), além
+  de cortes de trabalho por ator/quadro na decoração distante e no
+  carregamento de texturas. Não é promessa de milagre: desenhar a vila
+  inteira de longe, ainda mais com muitos mods/texturas HD, continua
+  custando; o teste no aparelho (painel de velocidade % na vila em
+  Original/2x/3x, com e sem mods) é quem confirma o ganho.
+- **Mudar opção gráfica vale num toque só**: o motor lê a configuração
+  uma vez, ao abrir; com o jogo vivo em segundo plano, tocar em
+  Iniciar jogo trazia o jogo antigo (configuração velha na memória) e
+  era preciso fechar e abrir de novo. Agora o jogo roda em processo
+  próprio que encerra ao voltar ao launcher, e se a configuração
+  gráfica mudou com o jogo aberto em segundo plano, o launcher
+  reinicia o jogo sozinho no mesmo toque, já com o valor novo.
+- **Exportar log encontra o log do motor**: o relatório agora inclui
+  as últimas linhas do log real do motor
+  (`logs/Ship of Harkinian.log`), sem caminhos pessoais, e mostra a
+  distância de renderização junto das configurações.
+- **Vulkan (MUITO EXPERIMENTAL), prontidão**: o caminho
+  launcher → motor → build foi revisado e a tentativa de abertura
+  agora valida janela, superfície, swapchain e a interface (ImGui)
+  antes de valer; se qualquer parte falhar, cai para OpenGL ES na
+  mesma abertura, sem tela preta, e a opção volta para OpenGL ES no
+  launcher. Continua desligada no build padrão e ainda não foi
+  compilada nem testada em aparelho: não é "Vulkan funcionando".
+
+- **Backup dos saves em Arquivos do jogo**: novo cartão **Saves** com
+  **Exportar saves** (ZIP com os 3 espaços e as opções gerais, no lugar
+  que a pessoa escolher pelo seletor do Android) e **Importar saves**
+  (confere se o ZIP é um backup válido antes de mexer em qualquer
+  coisa, mostra o que será substituído, pede confirmação e guarda uma
+  cópia automática dos saves atuais em `backups/` antes de importar).
+  Nada é apagado sem confirmação e sem cópia.
+- **Assinatura própria do APK**: o build passa a assinar com a chave
+  própria do César quando os secrets dela estão cadastrados no GitHub
+  (a chave nunca fica no repositório), inclusive no APK de teste —
+  atualização instala por cima, sem desinstalar. Sem os secrets, o
+  build de teste continua com a assinatura de depuração, como antes.
+  A primeira versão com a chave nova exige desinstalar a beta 0.1 uma
+  última vez (assinatura diferente); os saves ficam na pasta do jogo
+  e o backup novo ajuda a levá-los.
+
+### Avisos honestos
+
+- Sem ROM incluída: cada pessoa fornece seus próprios arquivos de jogo.
+- Compilado não é testado: esta beta precisa do teste em aparelho real.
+
 ## 0.1.0-beta — primeira beta (2026-12-30)
 
 Saímos da alpha. Esta é a primeira beta do Ocarina Mobile (a 1.0 fica para a

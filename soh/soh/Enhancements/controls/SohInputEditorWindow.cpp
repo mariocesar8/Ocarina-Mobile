@@ -1389,10 +1389,10 @@ void SohInputEditorWindow::DrawCameraControlPanel() {
                  CheckboxOptions()
                      .Color(THEME_COLOR)
                      .Tooltip("Inverts the Camera X Axis in:\n-First-Person/C-Up view\n-Weapon Aiming"));
+    // Ocarina Mobile: padrao normal (inverter desligado), sem DefaultValue(true).
     CVarCheckbox("Invert Aiming Y Axis", CVAR_SETTING("Controls.InvertAimingYAxis"),
                  CheckboxOptions()
                      .Color(THEME_COLOR)
-                     .DefaultValue(true)
                      .Tooltip("Inverts the Camera Y Axis in:\n-First-Person/C-Up view\n-Weapon Aiming"));
     CVarCheckbox("Invert Shield Aiming X Axis", CVAR_SETTING("Controls.InvertShieldAimingXAxis"),
                  CheckboxOptions().Color(THEME_COLOR).DefaultValue(true).Tooltip("Inverts the Shield Aiming X Axis"));
@@ -1446,7 +1446,7 @@ void SohInputEditorWindow::DrawCameraControlPanel() {
                  CheckboxOptions().Color(THEME_COLOR).Tooltip("Inverts the Camera X Axis in:\n-Free look"));
     CVarCheckbox(
         "Invert Camera Y Axis", CVAR_SETTING("FreeLook.InvertYAxis"),
-        CheckboxOptions().Color(THEME_COLOR).DefaultValue(true).Tooltip("Inverts the Camera Y Axis in:\n-Free look"));
+        CheckboxOptions().Color(THEME_COLOR).Tooltip("Inverts the Camera Y Axis in:\n-Free look")); // Ocarina Mobile: padrao normal
     CVarSliderFloat("Third-Person Horizontal Sensitivity: %.0f %%", CVAR_SETTING("FreeLook.CameraSensitivity.X"),
                     FloatSliderOptions()
                         .Color(THEME_COLOR)

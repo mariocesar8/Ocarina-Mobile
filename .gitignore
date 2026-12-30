@@ -462,3 +462,9 @@ soh/properties.h
 /clang-format.exe
 *.o2r
 local.properties
+
+# Ocarina Mobile: chave de assinatura NUNCA entra no repositorio
+*.jks
+*.keystore
+*.p12
+release.jks

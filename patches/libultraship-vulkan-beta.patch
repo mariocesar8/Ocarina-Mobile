@@ -55,7 +55,7 @@ index da8adcf..04a405e 100644
  
  #include <fstream>
  
-@@ -35,6 +38,18 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
+@@ -35,6 +38,20 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
      }
  #endif
      AddAvailableWindowBackend(Ship::WindowBackend::FAST3D_SDL_OPENGL);
@@ -65,7 +65,9 @@ index da8adcf..04a405e 100644
 +    // probe (instance/device reais, sem janela). Sem isto, id=3 cai no
 +    // fallback OpenGL ES com log (Config.cpp), nunca tela preta. Quem nao
 +    // escolheu Vulkan nao paga o custo do probe.
-+    if (Ship::Context::GetInstance()->GetConfig()->GetInt("Window.Backend.Id", -1) ==
++    auto ocarinaContext = Ship::Context::GetInstance();
++    if (ocarinaContext != nullptr && ocarinaContext->GetConfig() != nullptr &&
++        ocarinaContext->GetConfig()->GetInt("Window.Backend.Id", -1) ==
 +            static_cast<int>(Ship::WindowBackend::FAST3D_SDL_VULKAN) &&
 +        VulkanProbe()) {
 +        AddAvailableWindowBackend(Ship::WindowBackend::FAST3D_SDL_VULKAN);
@@ -74,7 +76,7 @@ index da8adcf..04a405e 100644
  }
  
  Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui)
-@@ -97,6 +112,22 @@ void Fast3dWindow::Init() {
+@@ -97,6 +114,22 @@ void Fast3dWindow::Init() {
          Ship::Context::GetInstance()->GetConfig()->GetInt("Shortcuts.MouseCapture", Ship::KbScancode::LUS_KB_F2));
  
      InitWindowManager();
@@ -97,7 +99,7 @@ index da8adcf..04a405e 100644
      mInterpreter->Init(mWindowManagerApi, mRenderingApi, Ship::Context::GetInstance()->GetName().c_str(), isFullscreen,
                         width, height, posX, posY);
      mWindowManagerApi->SetFullscreenChangedCallback(OnFullscreenChanged);
-@@ -148,6 +179,13 @@ void Fast3dWindow::InitWindowManager() {
+@@ -148,6 +181,13 @@ void Fast3dWindow::InitWindowManager() {
              mRenderingApi = new GfxRenderingAPIMetal();
              mWindowManagerApi = new GfxWindowBackendSDL2();
              break;
@@ -435,7 +437,7 @@ index d196f40..7898508 100644
  #endif
      }
      ImGui::DestroyContext();
-@@ -238,6 +266,29 @@ void Gui::ImGuiBackendInit() {
+@@ -238,6 +266,30 @@ void Gui::ImGuiBackendInit() {
          }
  #endif
  
@@ -449,10 +451,11 @@ index d196f40..7898508 100644
 +                            ? (Fast::GfxRenderingAPIVulkan*)interpreter->GetCurrentRenderingAPI()
 +                            : nullptr;
 +            if (api == nullptr || !api->VulkanInit(static_cast<SDL_Window*>(mImpl.Vulkan.Window))) {
-+                // OCARINA_MOBILE_VULKAN_BETA (fase 5): o trial ja tinha
-+                // validado janela/surface/device/swapchain; falha aqui
-+                // (ImGui) nao tem fallback na mesma abertura, entao a opcao
-+                // volta para OpenGL ES na proxima, sem loop de tela preta.
++                // OCARINA_MOBILE_VULKAN_BETA (fase 5): o trial ja validou
++                // janela/surface/device/swapchain E o ImGui Vulkan (contexto
++                // descartavel), entao falha aqui e ultimo recurso: nao tem
++                // fallback na mesma abertura, a opcao volta para OpenGL ES
++                // na proxima, sem loop de tela preta.
 +                SPDLOG_ERROR("[Vulkan beta] VulkanInit falhou; opcao voltou para OpenGL ES. "
 +                             "Feche e abra o jogo.");
 +                auto config = Ship::Context::GetInstance()->GetConfig();
@@ -465,7 +468,7 @@ index d196f40..7898508 100644
  #ifdef ENABLE_DX11
          case WindowBackend::FAST3D_DXGI_DX11:
              ImGui_ImplDX11_Init(static_cast<ID3D11Device*>(mImpl.Dx11.Device),
-@@ -300,6 +351,9 @@ void Gui::HandleWindowEvents(WindowEvent event) {
+@@ -300,6 +352,9 @@ void Gui::HandleWindowEvents(WindowEvent event) {
      switch (Context::GetInstance()->GetWindow()->GetWindowBackend()) {
          case WindowBackend::FAST3D_SDL_OPENGL:
          case WindowBackend::FAST3D_SDL_METAL:
@@ -475,7 +478,7 @@ index d196f40..7898508 100644
              ImGui_ImplSDL2_ProcessEvent(static_cast<const SDL_Event*>(event.Sdl.Event));
  #if defined(__ANDROID__) || defined(__IOS__)
              Mobile::ImGuiProcessEvent(mImGuiIo->WantTextInput);
-@@ -366,6 +420,16 @@ void Gui::ImGuiBackendNewFrame() {
+@@ -366,6 +421,16 @@ void Gui::ImGuiBackendNewFrame() {
              // Metal_NewFrame();
              break;
          }
@@ -492,7 +495,7 @@ index d196f40..7898508 100644
  #endif
          default:
              break;
-@@ -376,6 +440,9 @@ void Gui::ImGuiWMNewFrame() {
+@@ -376,6 +441,9 @@ void Gui::ImGuiWMNewFrame() {
      switch (Context::GetInstance()->GetWindow()->GetWindowBackend()) {
          case WindowBackend::FAST3D_SDL_OPENGL:
          case WindowBackend::FAST3D_SDL_METAL:
@@ -502,7 +505,7 @@ index d196f40..7898508 100644
              ImGui_ImplSDL2_NewFrame();
              break;
  #ifdef ENABLE_DX11
-@@ -882,6 +949,17 @@ void Gui::ImGuiRenderDrawData(ImDrawData* data) {
+@@ -882,6 +950,17 @@ void Gui::ImGuiRenderDrawData(ImDrawData* data) {
          case WindowBackend::FAST3D_DXGI_DX11:
              ImGui_ImplDX11_RenderDrawData(data);
              break;

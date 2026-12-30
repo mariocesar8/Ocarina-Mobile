@@ -222,8 +222,18 @@ void ObjMure2_Update(Actor* thisx, PlayState* play) {
     }
 
     // SOH [Enhancements] Extended draw distance
-    s32 distanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
-    if (CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0) || distanceMultiplier > 1) {
+    // Ocarina Mobile: CVars lidas 1 vez por quadro de logica para todos
+    // os grupos (a opcao so muda no launcher, vale na proxima abertura).
+    static u32 sCachedFrame = 0xFFFFFFFF;
+    static s32 sCachedDistance = 1;
+    static s32 sCachedWidescreen = 0;
+    if (sCachedFrame != play->gameplayFrames) {
+        sCachedFrame = play->gameplayFrames;
+        sCachedDistance = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+        sCachedWidescreen = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
+    }
+    s32 distanceMultiplier = sCachedDistance;
+    if (sCachedWidescreen || distanceMultiplier > 1) {
         f32 originalAspectRatio = 4.0f / 3.0f;
         f32 currentAspectRatio = OTRGetAspectRatio();
         // Adjust ratio difference based on field of view testing

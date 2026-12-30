@@ -1,6 +1,6 @@
 def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY');
 def buildAsApplication = !buildAsLibrary
-def androidAppVersionName = "0.1.0-beta"
+def androidAppVersionName = "0.2.0-beta"
 def sohConfigFile = (project.findProperty('sohConfigFile') ?: "shipofharkinian.json").toString()
 // Ocarina Mobile: Vulkan MUITO EXPERIMENTAL (OpenGL ES e o padrao estavel).
 // Desligada por padrao; ligar somente quando autorizado:
@@ -12,6 +12,14 @@ def ocarinaVulkan = (project.findProperty('ocarinaVulkan') ?: 'OFF').toString().
 if (!(ocarinaVulkan in ['ON', 'OFF'])) {
     throw new GradleException("ocarinaVulkan deve ser ON ou OFF (recebido: ${ocarinaVulkan})")
 }
+// Ocarina Mobile: ccache opcional para acelerar recompilacoes no CI.
+// Ligado pelo workflow (-PocarinaCcache=ON); desligado por padrao, entao
+// build local sem ccache instalado continua igual. O ccache e seguro por
+// hash de conteudo: arquivo/patch/flag mudou, recompila; igual, reaproveita.
+def ocarinaCcache = (project.findProperty('ocarinaCcache') ?: 'OFF').toString().trim().toUpperCase()
+def ccacheArgs = (ocarinaCcache == 'ON')
+    ? ["-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"]
+    : []
 if (buildAsApplication) {
     apply plugin: 'com.android.application'
 }
@@ -32,28 +40,48 @@ android {
         }
         minSdkVersion 24
         targetSdkVersion 33
-        versionCode 17
+        versionCode 18
         versionName androidAppVersionName
     }
     signingConfigs {
+        // Ocarina Mobile: assinatura propria do Cesar. A chave NUNCA fica
+        // no repositorio: no GitHub Actions ela vem dos secrets
+        // ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+        // ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD, decodificada num
+        // arquivo temporario do runner e passada via -PstoreFile etc.
+        // Sem essas propriedades (build local comum), o debug continua
+        // com a assinatura de depuracao automatica, como antes.
         release {
+            // Propriedade -P ou variavel de ambiente (o workflow usa
+            // ambiente, para a senha nao aparecer na linha de comando).
             def releaseStoreFile = project.findProperty('storeFile')
+                    ?: System.getenv('OCARINA_STORE_FILE')
             if (releaseStoreFile) {
                 storeFile file(releaseStoreFile)
                 storePassword project.findProperty('storePassword')
+                        ?: System.getenv('OCARINA_STORE_PASSWORD')
                 keyAlias project.findProperty('keyAlias')
+                        ?: System.getenv('OCARINA_KEY_ALIAS')
                 keyPassword project.findProperty('keyPassword')
+                        ?: System.getenv('OCARINA_KEY_PASSWORD')
             }
         }
     }
     buildTypes {
         debug {
+            // Com a chave propria presente, ate o APK de teste sai
+            // assinado com ela: atualizacao instala por cima, sem
+            // desinstalar. Sem chave, nada muda (assinatura debug).
+            if (project.findProperty('storeFile')
+                    || System.getenv('OCARINA_STORE_FILE')) {
+                signingConfig signingConfigs.release
+            }
             externalNativeBuild {
                 cmake {
                     // Ocarina Mobile: o APK debug precisa do motor otimizado.
                     // Sem isto, o AGP usa CMAKE_BUILD_TYPE=Debug e libultraship/ZAPD/SDL
                     // compilam em -O0 (sem otimizacao), derrubando FPS e extracao.
-                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}"
+                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}", *ccacheArgs
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -66,7 +94,7 @@ android {
             signingConfig signingConfigs.release
             externalNativeBuild {
                 cmake {
-                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}"
+                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}", *ccacheArgs
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -206,8 +234,9 @@ tasks.register("applyLibultrashipAndroidPatch") {
         // Ocarina Mobile: mini-painel da engrenagem pausa o jogo (congela o
         // loop de frames) e o slider de volume vale na hora (CVar aplicado
         // na thread do jogo).
-        // Ocarina Mobile: pos-filtro de apresentacao FXAA / upscale nitido
-        // experimental (gSettings.PostFilter), mutuamente exclusivo com MSAA.
+        // Ocarina Mobile: pos-filtro de apresentacao FXAA
+        // (gSettings.PostFilter=1), mutuamente exclusivo com MSAA.
+        // (O upscale nitido foi removido na beta 0.2.)
         def interpreterFile = file("${libultrashipDir}/src/fast/interpreter.cpp")
         if (!interpreterFile.text.contains("OCARINA_POST_FILTER")) {
             exec {
@@ -246,6 +275,18 @@ tasks.register("applyLibultrashipAndroidPatch") {
                 workingDir libultrashipDir
                 commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
                         "../patches/libultraship-ocarina-game-speed.patch"
+            }
+        }
+        // Ocarina Mobile: sem textura mascarada/blended registrada (o
+        // caso normal; so existe em momentos como a lava do King
+        // Dodongo), o interpretador pula a copia do caminho da textura
+        // e a busca na arvore a cada comando de carregar textura.
+        // Precisa vir depois do post-filter (mesmo arquivo).
+        if (!interpreterFile.text.contains("OCARINA_MASKED_TEXTURE_FASTPATH")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-masked-texture-fastpath.patch"
             }
         }
     }

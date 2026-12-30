@@ -139,9 +139,22 @@ void EnWood02_SpawnOffspring(EnWood02* this, PlayState* play) {
     s16 extraRot;
     s16 childParams;
     s32 i;
-    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
-    s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
-    s32 excludeGlitchActors = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
+    // Ocarina Mobile: CVars de distancia lidas 1 vez por quadro de logica
+    // para todas as arvores-mae (cada leitura e busca por hash de string;
+    // a opcao so muda no launcher, vale na proxima abertura).
+    static u32 sCachedFrame = 0xFFFFFFFF;
+    static s32 sCachedDrawDistance = 1;
+    static s32 sCachedWidescreen = 0;
+    static s32 sCachedExcludeGlitch = 0;
+    if (sCachedFrame != play->gameplayFrames) {
+        sCachedFrame = play->gameplayFrames;
+        sCachedDrawDistance = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+        sCachedWidescreen = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
+        sCachedExcludeGlitch = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
+    }
+    s32 drawDistanceMultiplier = sCachedDrawDistance;
+    s32 widescreenCulling = sCachedWidescreen;
+    s32 excludeGlitchActors = sCachedExcludeGlitch;
 
     for (i = 4; i >= 0; i--) {
         if ((this->unk_14E[i] & 0x7F) == 0) {

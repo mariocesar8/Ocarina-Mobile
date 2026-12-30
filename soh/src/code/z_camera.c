@@ -1521,7 +1521,10 @@ s32 Camera_Free(Camera* camera) {
                         CVarGetInteger(CVAR_ENHANCEMENT("MirroredWorld"), 0));
 
     camera->play->camX += newCamX * (invertXAxis ? -1 : 1);
-    camera->play->camY += newCamY * (CVarGetInteger(CVAR_SETTING("FreeLook.InvertYAxis"), 1) ? 1 : -1);
+    // Ocarina Mobile (beta 0.2): padrao normal, inverter DESLIGADO
+    // (antes o padrao do motor era 1 = invertido estilo voo: analogico
+    // para baixo olhava para cima, e arrastar para baixo tambem).
+    camera->play->camY += newCamY * (CVarGetInteger(CVAR_SETTING("FreeLook.InvertYAxis"), 0) ? 1 : -1);
 
     if (camera->play->camY > 0x32A4) {
         camera->play->camY = 0x32A4;

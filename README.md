@@ -1,8 +1,8 @@
 <p align="center"><img src="docs/logo.svg" alt="Ocarina Mobile" width="220"></p>
 
-# Ocarina Mobile — 0.1.0-beta
+# Ocarina Mobile — 0.2.0-beta
 
-**Primeira beta.** Saímos da alpha; a 1.0 fica para a primeira versão oficial.
+**Beta 0.2.** A 1.0 fica para a primeira versão oficial.
 
 O Ocarina Mobile é uma experiência Android própria para Ocarina of Time:
 launcher temático, desempenho otimizado, FPS até 120, controles touchscreen

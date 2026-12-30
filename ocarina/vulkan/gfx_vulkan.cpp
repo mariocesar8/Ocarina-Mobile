@@ -140,7 +140,7 @@ bool VulkanProbe() {
     }
     auto fail = [](const char* reason) {
         SPDLOG_WARN("[Vulkan beta] Probe: {}; usando OpenGL ES nesta abertura. "
-                    "A opcao Vulkan continua no launcher para tentar de novo.",
+                    "A opcao no launcher volta para OpenGL ES; da para escolher Vulkan de novo depois.",
                     reason);
         cached.store(0);
         return false;
@@ -520,6 +520,29 @@ bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width
         SDL_DestroyWindow(window);
         mWindow = nullptr;
         return false;
+    }
+    // O ImGui Vulkan so e iniciado de verdade dentro do Gui::Init, ja sem
+    // caminho de fallback na mesma abertura (janela SDL Vulkan criada,
+    // interpreter comprometido): se ele falhasse la, a sessao ficaria em
+    // tela preta ate fechar e reabrir. Entao o trial valida tambem o
+    // ImGui_ImplVulkan_Init + upload da fonte num contexto ImGui
+    // descartavel (o contexto real ainda nao existe neste ponto; o
+    // Gui::Init cria o dele depois e o VulkanInit repete o InitImGui).
+    // Falha aqui = fallback OpenGL ES nesta abertura, como o resto.
+    if (ImGui::GetCurrentContext() == nullptr) {
+        ImGui::CreateContext();
+        bool imguiOk = InitImGui();
+        if (imguiOk) {
+            ImGuiShutdown();
+        }
+        ImGui::DestroyContext();
+        if (!imguiOk) {
+            SPDLOG_WARN("[Vulkan beta] Trial do ImGui Vulkan falhou; caindo para OpenGL ES nesta abertura.");
+            ShutdownVulkan();
+            SDL_DestroyWindow(window);
+            mWindow = nullptr;
+            return false;
+        }
     }
     return true;
 }

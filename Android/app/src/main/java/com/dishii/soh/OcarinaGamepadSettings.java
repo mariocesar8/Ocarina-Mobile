@@ -79,8 +79,20 @@ public final class OcarinaGamepadSettings {
         });
     }
 
+    /**
+     * No launcher, segue a escala adaptativa da tela (mesma das
+     * Configurações, para o cartão do controle físico não ficar maior
+     * que o resto); no mini-painel do jogo, tamanho de projeto, como
+     * aprovado.
+     */
+    private static float uiScale(Context context) {
+        return context instanceof LauncherActivity
+                ? LauncherActivity.uiScaleFor(context) : 1f;
+    }
+
     private static float dp(Context context, float value) {
-        return value * context.getResources().getDisplayMetrics().density;
+        return value * context.getResources().getDisplayMetrics().density
+                * uiScale(context);
     }
 
     private static TextView text(Context context, String value, float sizeSp,
@@ -88,7 +100,7 @@ public final class OcarinaGamepadSettings {
         TextView view = new TextView(context);
         view.setText(value);
         view.setTextColor(color);
-        view.setTextSize(sizeSp);
+        view.setTextSize(sizeSp * uiScale(context));
         if (bold) {
             view.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         }
@@ -209,7 +221,7 @@ public final class OcarinaGamepadSettings {
         addSwitch(context, parent, applier,
                 "Inverter câmera vertical (Y)",
                 "Empurrar o analógico direito para cima olha para baixo",
-                "gSettings.FreeLook.InvertYAxis", 1);
+                "gSettings.FreeLook.InvertYAxis", 0);
         addSwitch(context, parent, applier,
                 "Inverter câmera horizontal (X)",
                 "Empurrar o analógico direito para a esquerda gira para a direita",
@@ -276,7 +288,7 @@ public final class OcarinaGamepadSettings {
         addSwitch(context, parent, applier,
                 "Inverter mira vertical (Y)",
                 "Na mira em 1ª pessoa, empurrar para cima olha para baixo",
-                "gSettings.Controls.InvertAimingYAxis", 1);
+                "gSettings.Controls.InvertAimingYAxis", 0);
         addSwitch(context, parent, applier,
                 "Inverter mira horizontal (X)", "",
                 "gSettings.Controls.InvertAimingXAxis", 0);

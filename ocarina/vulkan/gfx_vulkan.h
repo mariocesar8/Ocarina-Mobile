@@ -141,9 +141,11 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     ~GfxRenderingAPIVulkan() override;
 
     // Fase 5 (trial): chamado pelo Fast3dWindow ANTES de comprometer com o
-    // backend Vulkan. Cria a janela SDL com SDL_WINDOW_VULKAN e o núcleo
+    // backend Vulkan. Cria a janela SDL com SDL_WINDOW_VULKAN, o núcleo
     // Vulkan inteiro (instance/surface/device/swapchain/render pass/sync/
-    // recursos de desenho). Se qualquer passo falhar, limpa tudo, destrói a
+    // recursos de desenho) e valida o ImGui Vulkan num contexto
+    // descartável (o init real, no Gui::Init, já não tem fallback). Se
+    // qualquer passo falhar, limpa tudo, destrói a
     // janela e retorna false — quem chama cai para OpenGL ES na mesma
     // abertura. Se passar, a janela fica guardada (GetWindow) para o
     // gfx_sdl2 reusar em vez de criar outra.

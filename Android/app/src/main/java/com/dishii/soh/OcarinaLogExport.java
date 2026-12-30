@@ -12,6 +12,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -119,6 +120,11 @@ public final class OcarinaLogExport {
         sb.append("VSync: ").append(OcarinaData.getCVarInt(
                 context, "gSettings.VsyncEnabled", 1) != 0
                 ? "ligado" : "desligado").append('\n');
+        int drawDistance = OcarinaData.getCVarInt(
+                context, "gEnhancements.DisableDrawDistance", 1);
+        sb.append("Distância de renderização: ").append(
+                drawDistance <= 1 ? "Original" : drawDistance + "x")
+                .append('\n');
         sb.append("Volume principal: ").append(OcarinaData.getCVarInt(
                 context, "gSettings.Volume.Master", 100)).append("%\n");
 
@@ -194,14 +200,61 @@ public final class OcarinaLogExport {
     }
 
     /**
-     * Últimas linhas do log do motor, se existir um arquivo .log acessível
-     * na pasta de dados (o motor usa spdlog com arquivo rotativo; o nome
-     * exato varia por build, então procuramos o .log mais recente).
+     * Últimas linhas do log do motor. O motor (spdlog rotativo, ver
+     * Context::InitLogging no libultraship) grava em
+     * {@code <pasta do app>/logs/Ship of Harkinian.log} (rotações
+     * {@code .1.log}, {@code .2.log}...). Antes o exportador só olhava
+     * a raiz da pasta, nunca achava esse arquivo e o relatório saía com
+     * "Nenhum arquivo de log do motor encontrado". Agora procura na
+     * subpasta logs/ (e na raiz, por segurança) o .log mais recente.
+     * Caminhos absolutos são apagados das linhas: sem dado pessoal.
      */
     private static String tailEngineLog(Context context) {
         File root = OcarinaData.dataRoot(context);
+        File newest = newestLogFile(new File(root, "logs"));
+        File rootNewest = newestLogFile(root);
+        if (rootNewest != null && (newest == null
+                || rootNewest.lastModified() > newest.lastModified())) {
+            newest = rootNewest;
+        }
+        if (newest == null) {
+            return null;
+        }
+        ArrayDeque<String> tail = new ArrayDeque<>();
+        try (RandomAccessFile raf = new RandomAccessFile(newest, "r")) {
+            // O log rotativo pode ter até 10 MB; ler só o fim dele.
+            long length = raf.length();
+            long start = Math.max(0, length - 256 * 1024);
+            byte[] chunk = new byte[(int) (length - start)];
+            raf.seek(start);
+            raf.readFully(chunk);
+            String[] lines = new String(chunk, StandardCharsets.UTF_8)
+                    .split("\n");
+            // A primeira linha pode estar cortada do meio; descarta.
+            for (int i = start > 0 ? 1 : 0; i < lines.length; i++) {
+                String line = lines[i].replace("\r", "");
+                tail.addLast(sanitize(line, root));
+                if (tail.size() > MAX_ENGINE_LOG_LINES) {
+                    tail.removeFirst();
+                }
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        if (tail.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append('(').append(newest.getName()).append(")\n");
+        for (String line : tail) {
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static File newestLogFile(File dir) {
         File newest = null;
-        File[] files = root.listFiles();
+        File[] files = dir.listFiles();
         if (files != null) {
             for (File file : files) {
                 if (file.isFile()
@@ -213,27 +266,14 @@ public final class OcarinaLogExport {
                 }
             }
         }
-        if (newest == null) {
-            return null;
-        }
-        ArrayDeque<String> tail = new ArrayDeque<>();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                new FileInputStream(newest), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                tail.addLast(line);
-                if (tail.size() > MAX_ENGINE_LOG_LINES) {
-                    tail.removeFirst();
-                }
-            }
-        } catch (Exception e) {
-            return null;
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append('(').append(newest.getName()).append(")\n");
-        for (String line : tail) {
-            sb.append(line).append('\n');
-        }
-        return sb.toString();
+        return newest;
+    }
+
+    /** Apaga caminhos absolutos (pasta do app/armazenamento) da linha. */
+    private static String sanitize(String line, File root) {
+        String clean = line.replace(root.getAbsolutePath(), "<pasta do app>");
+        clean = clean.replace("/storage/emulated/0", "<armazenamento>");
+        clean = clean.replace("/sdcard", "<armazenamento>");
+        return clean;
     }
 }

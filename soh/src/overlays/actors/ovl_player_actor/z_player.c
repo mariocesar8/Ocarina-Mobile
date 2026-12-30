@@ -12675,7 +12675,9 @@ s16 func_8084ABD8(PlayState* play, Player* this, s32 arg2, s16 arg3) {
                             CVarGetInteger(CVAR_ENHANCEMENT("MirroredWorld"), 0)))
                               ? -1
                               : 1;
-    s8 invertYAxisMulti = CVarGetInteger(CVAR_SETTING("Controls.InvertAimingYAxis"), 1) ? 1 : -1;
+    // Ocarina Mobile (beta 0.2): mira padrao normal, inverter DESLIGADO
+    // (antes o padrao do motor era 1 = mira invertida estilo N64).
+    s8 invertYAxisMulti = CVarGetInteger(CVAR_SETTING("Controls.InvertAimingYAxis"), 0) ? 1 : -1;
     f32 xAxisMulti = CVarGetFloat(CVAR_SETTING("FirstPersonCameraSensitivity.X"), 1.0f);
     f32 yAxisMulti = CVarGetFloat(CVAR_SETTING("FirstPersonCameraSensitivity.Y"), 1.0f);
 

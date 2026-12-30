@@ -1,5 +1,5 @@
 diff --git a/include/fast/backends/gfx_opengl.h b/include/fast/backends/gfx_opengl.h
-index 9252985..c36b133 100644
+index 9252985..5fbbe4a 100644
 --- a/include/fast/backends/gfx_opengl.h
 +++ b/include/fast/backends/gfx_opengl.h
 @@ -91,6 +91,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
@@ -14,7 +14,7 @@ index 9252985..c36b133 100644
      FilteringMode mCurrentFilterMode = FILTER_THREE_POINT;
  
      GLint mMaxMsaaLevel = 1;
-+    // OCARINA_POST_FILTER: programa/VAO do passe FXAA/upscale nitido.
++    // OCARINA_POST_FILTER: programa/VAO do passe FXAA.
 +    GLuint mPostFilterProgram = 0;
 +    GLuint mPostFilterVao = 0;
 +    GLuint mPostFilterVbo = 0;
@@ -23,15 +23,15 @@ index 9252985..c36b133 100644
      GLuint mPixelDepthFb = 0;
      size_t mPixelDepthRbSize = 0;
 diff --git a/include/fast/backends/gfx_rendering_api.h b/include/fast/backends/gfx_rendering_api.h
-index d95bcc0..2ac6d0e 100644
+index d95bcc0..c5bc11b 100644
 --- a/include/fast/backends/gfx_rendering_api.h
 +++ b/include/fast/backends/gfx_rendering_api.h
 @@ -63,6 +63,13 @@ class GfxRenderingAPI {
      virtual void ClearFramebuffer(bool color, bool depth) = 0;
      virtual void ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) = 0;
      virtual void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) = 0;
-+    // OCARINA_POST_FILTER: pos-filtro de apresentacao (1=FXAA, 2=upscale
-+    // nitido experimental). Padrao: nao faz nada (backends sem suporte).
++    // OCARINA_POST_FILTER: pos-filtro de apresentacao FXAA (modo 1).
++    // Padrao: nao faz nada (backends sem suporte).
 +    virtual void ApplyPostFilter(int fbIdTarget, int fbIdSource, int mode) {
 +        (void)fbIdTarget;
 +        (void)fbIdSource;
@@ -41,34 +41,34 @@ index d95bcc0..2ac6d0e 100644
      GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) = 0;
      virtual void* GetFramebufferTextureId(int fbId) = 0;
 diff --git a/include/fast/interpreter.h b/include/fast/interpreter.h
-index 6c414b7..83697ed 100644
+index 6c414b7..5816f89 100644
 --- a/include/fast/interpreter.h
 +++ b/include/fast/interpreter.h
 @@ -491,6 +491,8 @@ class Interpreter {
      uintptr_t mGfxFrameBuffer{};
  
      unsigned int mMsaaLevel = 1;
-+    // OCARINA_POST_FILTER: 0=off, 1=FXAA, 2=upscale nitido (experimental).
++    // OCARINA_POST_FILTER: 0=off, 1=FXAA. (Upscale removido na beta 0.2.)
 +    int mPostFilterMode = 0;
      bool mDroppedFrame{};
      float* mBufVbo; // 3 vertices in a triangle and 32 floats per vtx
      size_t mBufVboLen{};
 diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
-index c0746d3..0ec2098 100644
+index c0746d3..c4e3af7 100644
 --- a/src/fast/backends/gfx_opengl.cpp
 +++ b/src/fast/backends/gfx_opengl.cpp
-@@ -853,6 +853,184 @@ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_sour
+@@ -853,6 +853,171 @@ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_sour
      }
  }
  
 +
 +// ---------------------------------------------------------------------------
-+// OCARINA_POST_FILTER: passe de apresentacao FXAA / upscale nitido.
++// OCARINA_POST_FILTER: passe de apresentacao FXAA.
 +// Um triangulo de tela cheia amostra a textura do frame do jogo e escreve
 +// na textura de apresentacao, na resolucao interna. Modo 1 = FXAA (suaviza
-+// bordas, barato, alternativa ao MSAA em aparelho fraco). Modo 2 = nitidez
-+// adaptativa tipo CAS (experimental; nao e DLSS/FSR, sem historico
-+// temporal). Estado GL restaurado ao final para nao quebrar Fast3D/ImGui.
++// bordas, barato, alternativa ao MSAA em aparelho fraco). O modo 2 era o
++// upscale nitido, removido na beta 0.2. Estado GL restaurado ao final
++// para nao quebrar Fast3D/ImGui.
 +// ---------------------------------------------------------------------------
 +void GfxRenderingAPIOGL::ApplyPostFilter(int fb_id_target, int fb_id_source, int mode) {
 +    if (mPostFilterFailed || mode <= 0 || fb_id_target <= 0 || fb_id_source <= 0 ||
@@ -107,21 +107,9 @@ index c0746d3..0ec2098 100644
 +            "out vec4 fragColor;\n"
 +            "uniform sampler2D uTex;\n"
 +            "uniform vec2 uTexel;\n"
-+            "uniform int uMode;\n"
 +            "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
 +            "void main() {\n"
 +            "    vec3 center = texture(uTex, vUv).rgb;\n"
-+            "    if (uMode == 2) {\n"
-+            // Nitidez adaptativa (CAS-like): realca detalhe sem estourar.
-+            "        vec3 n = texture(uTex, vUv + vec2(0.0, uTexel.y)).rgb;\n"
-+            "        vec3 s = texture(uTex, vUv - vec2(0.0, uTexel.y)).rgb;\n"
-+            "        vec3 e = texture(uTex, vUv + vec2(uTexel.x, 0.0)).rgb;\n"
-+            "        vec3 w = texture(uTex, vUv - vec2(uTexel.x, 0.0)).rgb;\n"
-+            "        vec3 blur = (n + s + e + w) * 0.25;\n"
-+            "        float amp = clamp(1.0 - abs(luma(center) - luma(blur)) * 2.0, 0.0, 1.0);\n"
-+            "        fragColor = vec4(clamp(center + (center - blur) * (0.35 + 0.45 * amp), 0.0, 1.0), 1.0);\n"
-+            "        return;\n"
-+            "    }\n"
 +            // FXAA simplificado: detecta borda pelo contraste de luma dos
 +            // vizinhos e mistura ao longo dela.
 +            "    float lC = luma(center);\n"
@@ -218,7 +206,6 @@ index c0746d3..0ec2098 100644
 +    glUniform1i(glGetUniformLocation(mPostFilterProgram, "uTex"), 0);
 +    glUniform2f(glGetUniformLocation(mPostFilterProgram, "uTexel"),
 +                1.0f / (float)fb_src.width, 1.0f / (float)fb_src.height);
-+    glUniform1i(glGetUniformLocation(mPostFilterProgram, "uMode"), mode);
 +    glBindVertexArray(mPostFilterVao);
 +    glDrawArrays(GL_TRIANGLES, 0, 3);
 +    glBindVertexArray(0);
@@ -243,31 +230,33 @@ index c0746d3..0ec2098 100644
      return (void*)(uintptr_t)mFrameBuffers[fb_id].clrbuf;
  }
 diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
-index 70c0336..0e2233a 100644
+index 70c0336..927295f 100644
 --- a/src/fast/interpreter.cpp
 +++ b/src/fast/interpreter.cpp
-@@ -4271,6 +4271,9 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
+@@ -4271,6 +4271,11 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
      mCurDimensions.internal_mul =
          Ship::Context::GetInstance()->GetConsoleVariables()->GetFloat(CVAR_INTERNAL_RESOLUTION, 1);
      mMsaaLevel = Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_MSAA_VALUE, 1);
-+    // OCARINA_POST_FILTER (gSettings.PostFilter): 0=off, 1=FXAA, 2=nitido.
++    // OCARINA_POST_FILTER (gSettings.PostFilter): 0=off, 1=FXAA. O valor
++    // 2 era o upscale nitido, removido na beta 0.2: qualquer valor fora
++    // de 1 vira desligado, mesmo com config antiga gravada.
 +    mPostFilterMode =
-+        Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger("gSettings.PostFilter", 0);
++        Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger("gSettings.PostFilter", 0) == 1 ? 1 : 0;
  
      mCurDimensions.width = width;
      mCurDimensions.height = height;
-@@ -4360,7 +4363,9 @@ void Interpreter::StartFrame() {
+@@ -4360,7 +4365,9 @@ void Interpreter::StartFrame() {
  
      mPrvDimensions = mCurDimensions;
      mPrevNativeDimensions = mNativeDimensions;
 -    if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1) {
-+    // OCARINA_POST_FILTER: com FXAA/upscale nitido ligado, sempre renderiza
++    // OCARINA_POST_FILTER: com FXAA ligado, sempre renderiza
 +    // para o framebuffer (precisa da textura para amostrar), mesmo a 100%.
 +    if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1 || mPostFilterMode > 0) {
          mRendersToFb = true;
          if (!ViewportMatchesRendererResolution()) {
              mRapi->UpdateFramebufferParameters(mGameFb, mCurDimensions.width, mCurDimensions.height, mMsaaLevel, true,
-@@ -4371,9 +4376,14 @@ void Interpreter::StartFrame() {
+@@ -4371,9 +4378,14 @@ void Interpreter::StartFrame() {
              mRapi->UpdateFramebufferParameters(mGameFb, mGfxCurrentWindowDimensions.width,
                                                 mGfxCurrentWindowDimensions.height, mMsaaLevel, false, true, true, true);
          }
@@ -285,12 +274,12 @@ index 70c0336..0e2233a 100644
          }
      } else {
          mRendersToFb = false;
-@@ -4412,6 +4422,13 @@ void Interpreter::RunGuiOnly() {
+@@ -4412,6 +4424,13 @@ void Interpreter::RunGuiOnly() {
              } else {
                  mRapi->ResolveMSAAColorBuffer(0, mGameFb);
              }
 +        } else if (mPostFilterMode > 0) {
-+            // OCARINA_POST_FILTER: FXAA/upscale nitido do frame do jogo
++            // OCARINA_POST_FILTER: FXAA do frame do jogo
 +            // para a textura de apresentacao. Mutuamente exclusivo com
 +            // MSAA no launcher; com MSAA ligado, o pos-filtro nao roda.
 +            mRapi->ApplyPostFilter(mGameFbMsaaResolved, mGameFb, mPostFilterMode);
@@ -299,12 +288,12 @@ index 70c0336..0e2233a 100644
          } else {
              mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFb);
          }
-@@ -4477,6 +4494,13 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+@@ -4477,6 +4496,13 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
              } else {
                  mRapi->ResolveMSAAColorBuffer(0, mGameFb);
              }
 +        } else if (mPostFilterMode > 0) {
-+            // OCARINA_POST_FILTER: FXAA/upscale nitido do frame do jogo
++            // OCARINA_POST_FILTER: FXAA do frame do jogo
 +            // para a textura de apresentacao. Mutuamente exclusivo com
 +            // MSAA no launcher; com MSAA ligado, o pos-filtro nao roda.
 +            mRapi->ApplyPostFilter(mGameFbMsaaResolved, mGameFb, mPostFilterMode);

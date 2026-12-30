@@ -2662,14 +2662,44 @@ void Actor_UpdateAll(PlayState* play, ActorContext* actorCtx) {
                 }
             } else {
                 Math_Vec3f_Copy(&actor->prevPos, &actor->world.pos);
-                actor->xzDistToPlayer = Actor_WorldDistXZToActor(actor, &player->actor);
-                actor->yDistToPlayer = Actor_HeightDiff(actor, &player->actor);
-                actor->xyzDistToPlayerSq = SQ(actor->xzDistToPlayer) + SQ(actor->yDistToPlayer);
 
-                actor->yawTowardsPlayer = Actor_WorldYawTowardActor(actor, &player->actor);
+                // Ocarina Mobile: decoracao (ACTORCAT_PROP) so na zona
+                // estendida de distancia atualiza 1 a cada 4 quadros de
+                // logica, escalonada pela posicao (ver
+                // Ship_CalcShouldDrawAndUpdateEx). Atores com update
+                // sempre ligado (filhos de arvore-mae, grupos ativos)
+                // nao sao espacados: o update deles e a checagem de
+                // despawn/colisor e precisa rodar todo quadro. NPCs,
+                // inimigos e plataformas (BG) tambem nao: a flag so e
+                // marcada para ACTORCAT_PROP.
+                bool ocarinaDrawOnly =
+                    (actor->flags & ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED) &&
+                    !(actor->flags & ACTOR_FLAG_UPDATE_CULLING_DISABLED);
+                bool ocarinaThrottled =
+                    !ocarinaDrawOnly && (actor->category == ACTORCAT_PROP) &&
+                    (actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE) &&
+                    !(actor->flags & ACTOR_FLAG_UPDATE_CULLING_DISABLED) &&
+                    (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 3) != 0);
+
+                // Nos quadros espacados (e no desenha-mas-nao-atualiza de
+                // cenario) ninguem le distancia/angulo ate o jogador: o
+                // update nao roda e o desenho da decoracao nao usa esses
+                // valores. Pular o sqrt/atan2 por ator nesses quadros;
+                // quando o ator volta a atualizar, os valores sao
+                // recalculados antes do update, como sempre.
+                if (!ocarinaThrottled &&
+                    !(ocarinaDrawOnly && (actor->category == ACTORCAT_PROP))) {
+                    actor->xzDistToPlayer = Actor_WorldDistXZToActor(actor, &player->actor);
+                    actor->yDistToPlayer = Actor_HeightDiff(actor, &player->actor);
+                    actor->xyzDistToPlayerSq = SQ(actor->xzDistToPlayer) + SQ(actor->yDistToPlayer);
+
+                    actor->yawTowardsPlayer = Actor_WorldYawTowardActor(actor, &player->actor);
+                }
                 actor->flags &= ~ACTOR_FLAG_SFX_FOR_PLAYER_BODY_HIT;
 
-                if ((DECR(actor->freezeTimer) == 0) &&
+                // DECR roda todo quadro, como antes do espacamento.
+                bool ocarinaFrozen = (DECR(actor->freezeTimer) != 0);
+                if (!ocarinaThrottled && !ocarinaDrawOnly && !ocarinaFrozen &&
                     (actor->flags & (ACTOR_FLAG_UPDATE_CULLING_DISABLED | ACTOR_FLAG_INSIDE_CULLING_VOLUME))) {
                     if (actor == player->focusActor) {
                         actor->isTargeted = true;
@@ -2973,6 +3003,7 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
     if (func_800314D4(play, actor, projectedPos, projectedW)) {
         *shouldUpdate = true;
         *shouldDraw = true;
+        actor->flags &= ~ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED;
         return true;
     }
 
@@ -3015,7 +3046,14 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
                     actor->id == ACTOR_EN_DU ||     // Darunia (Fire temple BK skip)
                     actor->id == ACTOR_DOOR_WARP1   // Blue warps (wrong warps)
                 ) {
+                    // Ocarina Mobile: desenha, mas nao atualiza na zona
+                    // estendida (antes: shouldUpdate ficava false e a
+                    // flag de volume desligava; agora e uma flag propria,
+                    // para nao apagar quem depende do volume, ex. filhos
+                    // de arvore-mae). Actor_UpdateAll respeita a flag.
                     *shouldDraw = true;
+                    *shouldUpdate = false;
+                    actor->flags |= ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED;
                     return true;
                 }
 
@@ -3029,6 +3067,7 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
             }
 
             *shouldDraw = true;
+            actor->flags &= ~ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED;
             // Ocarina Mobile: na zona estendida (fora do alcance original,
             // onde no jogo original o ator nem desenhava nem atualizava),
             // atores de cenario (ACTORCAT_PROP: arvores, arbustos, grama,
@@ -3039,12 +3078,19 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
             // unidades, ja dentro da zona original). Desenhar continua
             // todo quadro. NPCs, inimigos e plataformas (BG) nao entram
             // nisso: animacao e comportamento deles seguem normais.
-            if (actor->category == ACTORCAT_PROP &&
-                (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 3) != 0)) {
-                *shouldUpdate = false;
-            } else {
-                *shouldUpdate = true;
-            }
+            //
+            // Aqui shouldUpdate=false significa apenas "so zona
+            // estendida" (quem chama traduz para a flag
+            // ACTOR_FLAG_OCARINA_EXTENDED_ZONE e Actor_UpdateAll faz o
+            // espacamento). Antes o espacamento era feito desligando
+            // ACTOR_FLAG_INSIDE_CULLING_VOLUME 3 de cada 4 quadros, e os
+            // filhos de arvore-mae (En_Wood02, update sempre ligado) se
+            // apagavam ao ver a flag desligada; a mae renascia o filho no
+            // quadro seguinte (spawn + raycast de chao + colisor), num
+            // ciclo continuo de nasce/morre para cada arvore/arbusto da
+            // zona estendida. Era custo de CPU puro na Vila dos Kokiri
+            // com distancia 2x/3x/5x, sem nenhum ganho visual.
+            *shouldUpdate = (actor->category != ACTORCAT_PROP);
             return true;
         }
     }
@@ -3112,12 +3158,27 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
                                                    &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
                                                    widescreenCulling, excludeGlitchActors);
 
-                    if (shipShouldUpdate) {
+                    // Ocarina Mobile: dentro da zona estendida o ator
+                    // continua "dentro do volume" (filhos de arvore-mae
+                    // se apagam se essa flag desligar). O espacamento de
+                    // update da decoracao distante vai numa flag propria,
+                    // aplicada em Actor_UpdateAll.
+                    if (shipShouldDraw) {
                         actor->flags |= ACTOR_FLAG_INSIDE_CULLING_VOLUME;
+                        if (!shipShouldUpdate &&
+                            !(actor->flags & ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED)) {
+                            actor->flags |= ACTOR_FLAG_OCARINA_EXTENDED_ZONE;
+                        } else {
+                            actor->flags &= ~ACTOR_FLAG_OCARINA_EXTENDED_ZONE;
+                        }
                     } else {
-                        actor->flags &= ~ACTOR_FLAG_INSIDE_CULLING_VOLUME;
+                        actor->flags &= ~(ACTOR_FLAG_INSIDE_CULLING_VOLUME |
+                                          ACTOR_FLAG_OCARINA_EXTENDED_ZONE |
+                                          ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED);
                     }
                 } else {
+                    actor->flags &= ~(ACTOR_FLAG_OCARINA_EXTENDED_ZONE |
+                                      ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED);
                     if (func_800314B0(play, actor)) {
                         actor->flags |= ACTOR_FLAG_INSIDE_CULLING_VOLUME;
                     } else {

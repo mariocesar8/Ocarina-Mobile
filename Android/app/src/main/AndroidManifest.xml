@@ -114,8 +114,14 @@
             </intent-filter>
         </activity>
 
+        <!-- O jogo roda em processo proprio (":game"): ao voltar ao
+             launcher o processo do jogo encerra de verdade, entao a
+             proxima abertura e sempre um motor novo lendo a
+             configuracao atual (sem SDL_main repetido no mesmo
+             processo nem configuracao antiga presa na memoria). -->
         <activity android:name="MainActivity"
             android:label="@string/app_name"
+            android:process=":game"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"

@@ -209,6 +209,21 @@ typedef struct {
 // Flag controlling the use of `Actor.sfx`. Do not use directly. See Actor_PlaySfx_FlaggedTimer
 #define ACTOR_FLAG_SFX_TIMER (1 << 28)
 
+// Ocarina Mobile: ator de cenario (ACTORCAT_PROP) dentro apenas da zona
+// estendida de distancia de renderizacao (fora da zona original). Ele
+// desenha todo quadro e continua "dentro do volume" para quem depende
+// disso (ex.: filhos de arvore-mae do En_Wood02, que se apagam se a flag
+// ACTOR_FLAG_INSIDE_CULLING_VOLUME desligar), mas o update dele e
+// espacado para 1 a cada 4 quadros de logica em Actor_UpdateAll.
+#define ACTOR_FLAG_OCARINA_EXTENDED_ZONE (1 << 29)
+
+// Ocarina Mobile: ator que so desenha na zona estendida e nao atualiza
+// nela (lista de atores que quebram glitches se atualizarem de longe,
+// ver Ship_CalcShouldDrawAndUpdateEx). Comportamento anterior preservado:
+// antes isso era feito desligando ACTOR_FLAG_INSIDE_CULLING_VOLUME, o que
+// tambem apagava filhos de arvore-mae por engano.
+#define ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED (1 << 30)
+
 typedef struct Actor {
     /* 0x000 */ s16 id; // Actor ID
     /* 0x002 */ u8 category; // Actor category. Refer to the corresponding enum for values

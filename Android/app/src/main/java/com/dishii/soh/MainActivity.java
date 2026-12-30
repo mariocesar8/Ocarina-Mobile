@@ -81,6 +81,9 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
 
         preferences = getSharedPreferences("com.dishii.soh.prefs", Context.MODE_PRIVATE);
         updateCurrentDataRootPath();
+        // Beta 0.2: câmera/mira normais por padrão (migração única,
+        // antes de gravar CVars e de o overlay ler as preferências).
+        OcarinaData.migrateCameraInvertOnce(this);
 
         // Ocarina Mobile: câmera livre (FreeLook) sempre ligada. É o
         // comportamento pedido para os controles Essencial Hyrule: arrastar
@@ -113,7 +116,33 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         setupTouchControls();
         attachController();
 
+        // Marcador para o launcher saber que o jogo está vivo e com
+        // qual configuração gráfica ele abriu (um toque só ao mudar
+        // opção gráfica: ver OcarinaData.graphicsSignature).
+        String signature = getIntent() == null ? null
+                : getIntent().getStringExtra(
+                        OcarinaData.EXTRA_GRAPHICS_SIGNATURE);
+        OcarinaData.writeGameMarker(this,
+                signature != null ? signature
+                        : OcarinaData.graphicsSignature(this));
+
         Log.i("OcarinaMobile", "onCreate complete");
+    }
+
+    @Override
+    protected void onDestroy() {
+        // super.onDestroy() (SDLActivity) envia o quit ao motor e
+        // espera a thread do jogo terminar.
+        super.onDestroy();
+        OcarinaData.clearGameMarker(this);
+        // O jogo roda em processo próprio (":game"): encerrar o
+        // processo aqui garante que a próxima abertura seja um motor
+        // novo, lendo a configuração atual do arquivo. Sem isto, o
+        // SDL_main rodaria de novo no mesmo processo, com estado
+        // nativo antigo, e a configuração nova só valeria depois de
+        // fechar e abrir outra vez. O launcher vive em outro
+        // processo e não é afetado.
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     /**
@@ -157,6 +186,15 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     }
 
     public static String getDataRootPathFromNative() {
+        // O motor grava o log em <pasta do app>/logs/Ship of
+        // Harkinian.log (spdlog rotativo). Garantir a subpasta antes de
+        // ele abrir o arquivo, para o Exportar log sempre encontrar.
+        try {
+            if (currentDataRootPath != null) {
+                new File(currentDataRootPath, "logs").mkdirs();
+            }
+        } catch (Exception ignored) {
+        }
         return currentDataRootPath;
     }
 
@@ -1134,9 +1172,9 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     /**
      * Voltar ao menu (engrenagem ⚙, já confirmado): abre o launcher e
      * fecha esta Activity. O onDestroy do SDLActivity envia o quit ao
-     * motor e espera a thread terminar — é o caminho de saída que o
-     * próprio SDL oferece, sem matar o processo. Reabrir o jogo depois
-     * precisa ser confirmado no aparelho (ciclo de vida do SDL).
+     * motor e espera a thread terminar; em seguida o processo do
+     * jogo (":game") encerra, então reabrir é sempre um motor novo
+     * lendo a configuração atual.
      */
     @Override
     public void onExitToLauncher() {
