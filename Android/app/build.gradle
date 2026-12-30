@@ -308,7 +308,7 @@ gradle.buildFinished { result ->
             sb.append(e.class.name).append(": ").append(String.valueOf(e.message)).append(" <- ")
             e = e.cause
         }
-        def msg = sb.toString().take(3000).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        def msg = sb.toString().takeRight(3000).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         println "::error title=Ocarina Gradle failure::${msg}"
     }
 }
