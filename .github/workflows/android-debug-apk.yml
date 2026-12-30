@@ -4,6 +4,12 @@ name: Android Debug APK (sem segredos)
 # EXPERIMENTAL) juntos no mesmo APK. A escolha e feita no launcher
 # (Configuracoes > Graficos); se a Vulkan falhar, volta para OpenGL ES.
 # Um cache so, um artefato so: "ocarina-debug-apk".
+#
+# Assinatura propria do Cesar: se os 4 secrets da chave estiverem
+# cadastrados no GitHub, o APK sai assinado com a chave dele e
+# atualizacao instala por cima. Sem secrets, continua a assinatura
+# de depuracao automatica, sem quebrar nada. A chave e decodificada
+# fora do repositorio, so na maquina de compilacao.
 
 on:
   workflow_dispatch:
@@ -58,9 +64,27 @@ jobs:
           cmake --build build-linux --target GenerateSohOtr --parallel
           cp soh/soh.o2r Android/app/src/main/assets/soh.o2r
 
+      # Assinatura propria: a chave vem dos secrets do GitHub
+      # (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+      # ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD), nunca do repositorio.
+      - name: Preparar assinatura propria (se secrets existirem)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            echo "${KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/ocarina-mobile.keystore"
+            echo "OCARINA_STORE_FILE=${RUNNER_TEMP}/ocarina-mobile.keystore" >> "${GITHUB_ENV}"
+            echo "Assinatura propria: chave encontrada nos secrets."
+          else
+            echo "Assinatura propria: secrets ainda nao cadastrados; usando assinatura de depuracao."
+          fi
+
       - name: Compilar APK (OpenGL ES + Vulkan juntos)
         env:
           GIT_TAG: debug-${{ github.run_number }}
+          OCARINA_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          OCARINA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          OCARINA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd Android && ./gradlew assembleDebug -PocarinaVulkan=ON -PocarinaCcache=ON --stacktrace
 
