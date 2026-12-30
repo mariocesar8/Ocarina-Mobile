@@ -61,6 +61,15 @@ public final class OcarinaData {
     public static final String PREF_TOUCH_FACE_BUTTON_LAYOUT = "touchFaceButtonLayout";
     public static final String PREF_TOUCH_LEFT_STICK_FLOATING = "touchLeftStickFloating";
     public static final String PREF_BACKGROUND_VIDEO_ENABLED = "backgroundVideoEnabled";
+    /** Música ambiente do launcher (original, embutida em assets/musica.m4a). */
+    public static final String PREF_AMBIENT_MUSIC_ENABLED = "ambientMusicEnabled";
+    /**
+     * Volume fixo da música ambiente: 15% do volume original do
+     * arquivo, bem baixinha sempre (pedido de César). Sem controle
+     * de volume para o usuário — só o interruptor ligar/desligar.
+     */
+    public static final float AMBIENT_MUSIC_VOLUME_FRACTION = 0.15f;
+    public static final String AMBIENT_MUSIC_ASSET = "musica.m4a";
     /** Nome da ROM escolhida na pasta raiz (várias podem coexistir). */
     public static final String PREF_ACTIVE_ROM = "ocarinaActiveRom";
     /** Chave liga/desliga de Texturas/Mods (tudo da pasta mods de uma vez). */

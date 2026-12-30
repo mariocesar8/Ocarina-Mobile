@@ -1,8 +1,8 @@
 <p align="center"><img src="docs/logo.svg" alt="Ocarina Mobile" width="220"></p>
 
-# Ocarina Mobile — 0.2.0-beta
+# Ocarina Mobile — 1.0.0
 
-**Beta 0.2.** A 1.0 fica para a primeira versão oficial.
+**Versão 1.0 — primeira versão oficial.**
 
 O Ocarina Mobile é uma experiência Android própria para Ocarina of Time:
 launcher temático, desempenho otimizado, FPS até 120, controles touchscreen
@@ -18,7 +18,7 @@ pessoa fornece seus próprios arquivos de jogo legalmente.
 
 - OpenGL ES é o padrão estável; **Vulkan é MUITO EXPERIMENTAL**, com retorno
   automático para OpenGL ES se falhar, e ainda não foi validada em aparelho.
-- Novidades desta beta: veja o [CHANGELOG](CHANGELOG.md).
+- Novidades desta versão: veja o [CHANGELOG](CHANGELOG.md).
 - Créditos e licenças do código aberto de origem estão mantidos abaixo.
 
 ---

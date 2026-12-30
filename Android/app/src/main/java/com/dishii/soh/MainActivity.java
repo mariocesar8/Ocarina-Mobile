@@ -27,7 +27,14 @@ import android.content.pm.PackageManager;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.MotionEvent;
 import android.view.WindowManager;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import android.widget.Toast;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -77,6 +84,9 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         Log.i("OcarinaMobile", "onCreate start");
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Tela cheia de verdade no jogo (sem barra de notificações nem
+        // de navegação). O launcher faz o mesmo na tela dele.
+        setupImmersiveMode();
         requestHighestRefreshRateMode();
 
         preferences = getSharedPreferences("com.dishii.soh.prefs", Context.MODE_PRIVATE);
@@ -177,6 +187,110 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
             }
         } catch (Exception e) {
             Log.w("OcarinaMobile", "Could not request high refresh rate mode", e);
+        }
+    }
+
+    // ------------------------------------------------ Tela cheia (immersive)
+    // O SDL abre a janela como "não fullscreen": no onCreate ele enfileira
+    // setWindowStyle(false), que limpa FLAG_FULLSCREEN, marca
+    // FLAG_FORCE_NOT_FULLSCREEN e mostra as barras — por isso a barra de
+    // notificações (horário, Wi-Fi) ficava no jogo apesar do tema
+    // Fullscreen do manifesto, e o motor nunca pede fullscreen. Esconder
+    // uma vez só no onCreate não basta: a mensagem enfileirada do SDL
+    // desfaz em seguida, e o mesmo pode acontecer ao criar a janela
+    // nativa, ao voltar de outra tela (permissão, seletor de arquivo) ou
+    // ao arrastar da borda. Então reaplicamos ao retomar foco/resume e
+    // vigiamos os insets: se as barras reaparecerem com o jogo em foco,
+    // escondemos de novo. O launcher tem o immersive dele (outra
+    // Activity, outro processo) e nada aqui intercepta toque: controles touch,
+    // engrenagem e painel seguem recebendo tudo normalmente.
+
+    private final Handler immersiveHandler =
+            new Handler(Looper.getMainLooper());
+    private final Runnable rehideSystemBars = this::applyImmersiveMode;
+    private volatile boolean systemBarsVisible;
+
+    private void setupImmersiveMode() {
+        // Conteúdo até as bordas da tela (inclusive sob o recorte da
+        // câmera): sem isto, mostrar/esconder as barras redimensiona o
+        // jogo e a superfície do SDL fica menor que a tela.
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        View decor = getWindow().getDecorView();
+        // Não substituímos o OnSystemUiVisibilityChangeListener do SDL;
+        // só observamos os insets, sem consumir (o layout não muda).
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
+            boolean visible = insets.isVisible(
+                    WindowInsetsCompat.Type.statusBars()
+                            | WindowInsetsCompat.Type.navigationBars());
+            systemBarsVisible = visible;
+            if (!visible) {
+                immersiveHandler.removeCallbacks(rehideSystemBars);
+            } else if (hasWindowFocus()) {
+                // FLAG_FORCE_NOT_FULLSCREEN presente = o SDL (ou o
+                // sistema) desfez o fullscreen: re-esconde já. Sem a
+                // flag, foi arrastar da borda: as barras são temporárias
+                // e somem sozinhas; o atraso é só rede de segurança.
+                boolean undoneBySdl = (getWindow().getAttributes().flags
+                        & WindowManager.LayoutParams
+                                .FLAG_FORCE_NOT_FULLSCREEN) != 0;
+                scheduleRehideSystemBars(undoneBySdl ? 0 : 2500);
+            }
+            return insets;
+        });
+        applyImmersiveMode();
+        // Depois da mensagem enfileirada do SDL no onCreate dele.
+        decor.post(this::applyImmersiveMode);
+    }
+
+    private void scheduleRehideSystemBars(long delayMs) {
+        immersiveHandler.removeCallbacks(rehideSystemBars);
+        immersiveHandler.postDelayed(rehideSystemBars, delayMs);
+    }
+
+    private void applyImmersiveMode() {
+        // Desfaz o "não fullscreen" do SDL e reforça o pedido.
+        getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            if (params.layoutInDisplayCutoutMode
+                    != WindowManager.LayoutParams
+                            .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                params.layoutInDisplayCutoutMode = WindowManager
+                        .LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(params);
+            }
+        }
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(),
+                        getWindow().getDecorView());
+        // Arrastar da borda mostra as barras por instantes (para ver
+        // horário/sair) e elas somem sozinhas, como nos jogos.
+        controller.setSystemBarsBehavior(WindowInsetsControllerCompat
+                .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        controller.hide(WindowInsetsCompat.Type.systemBars());
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // Android 10 e anteriores: immersive sticky pelas flags
+            // clássicas (o controller acima já cobre, isto garante o
+            // layout sob as barras nessas versões).
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        // super primeiro: é ele que retoma/pausa o motor no SDL.
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            // Voltou de permissão/seletor/outra tela: tela cheia de novo.
+            applyImmersiveMode();
         }
     }
 
@@ -1010,6 +1124,7 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     @Override
     protected void onResume() {
         super.onResume();
+        applyImmersiveMode();
         // O usuário pode ter mudado tema/analógico/câmera no launcher.
         if (touchControls != null) {
             touchControls.refreshFromPrefs();
@@ -1029,6 +1144,19 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     private boolean gamepadStartHeld;
     private boolean gamepadSelectHeld;
     private boolean gamepadComboFired;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        // Só observa, nunca consome: se as barras apareceram (arrastar
+        // da borda) e o jogador tocou no jogo, elas somem logo depois.
+        // Toque na própria barra de navegação é do sistema e não passa
+        // por aqui, então sair do jogo continua funcionando.
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN
+                && systemBarsVisible) {
+            scheduleRehideSystemBars(1200);
+        }
+        return super.dispatchTouchEvent(event);
+    }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {

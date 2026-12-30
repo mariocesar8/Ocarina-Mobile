@@ -2675,11 +2675,19 @@ void Actor_UpdateAll(PlayState* play, ActorContext* actorCtx) {
                 bool ocarinaDrawOnly =
                     (actor->flags & ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED) &&
                     !(actor->flags & ACTOR_FLAG_UPDATE_CULLING_DISABLED);
+                // NPC longe (so zona estendida): update 1 a cada 2
+                // quadros de logica, escalonado. Nao congela: animacao
+                // e comportamento seguem, so a metade da taxa onde o
+                // jogador esta longe demais para notar. De perto
+                // (zona original) tudo normal.
                 bool ocarinaThrottled =
-                    !ocarinaDrawOnly && (actor->category == ACTORCAT_PROP) &&
+                    !ocarinaDrawOnly &&
                     (actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE) &&
                     !(actor->flags & ACTOR_FLAG_UPDATE_CULLING_DISABLED) &&
-                    (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 3) != 0);
+                    (((actor->category == ACTORCAT_PROP) &&
+                      (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 3) != 0)) ||
+                     ((actor->category == ACTORCAT_NPC) &&
+                      (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 1) != 0)));
 
                 // Nos quadros espacados (e no desenha-mas-nao-atualiza de
                 // cenario) ninguem le distancia/angulo ate o jogador: o
@@ -2783,11 +2791,17 @@ void Actor_Draw(PlayState* play, Actor* actor) {
     FrameInterpolation_RecordOpenChild(actor, 0);
     OPEN_DISPS(play->state.gfxCtx);
 
+    // Decoracao longe (so zona estendida): reaproveita as luzes ja
+    // ligadas em vez de religar todas as luzes da cena por ator, a
+    // cada quadro interpolado. De perto, caminho normal. O Lights e
+    // sempre criado (barato) porque a sombra recebe esse ponteiro.
     lights = LightContext_NewLights(&play->lightCtx, play->state.gfxCtx);
-
-    Lights_BindAll(lights, play->lightCtx.listHead,
-                   (actor->flags & ACTOR_FLAG_IGNORE_POINTLIGHTS) ? NULL : &actor->world.pos);
-    Lights_Draw(lights, play->state.gfxCtx);
+    if (!((actor->category == ACTORCAT_PROP) &&
+          (actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE))) {
+        Lights_BindAll(lights, play->lightCtx.listHead,
+                       (actor->flags & ACTOR_FLAG_IGNORE_POINTLIGHTS) ? NULL : &actor->world.pos);
+        Lights_Draw(lights, play->state.gfxCtx);
+    }
 
     FrameInterpolation_RecordActorPosRotMatrix();
     if (actor->flags & ACTOR_FLAG_IGNORE_QUAKE) {
@@ -3003,7 +3017,7 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
     if (func_800314D4(play, actor, projectedPos, projectedW)) {
         *shouldUpdate = true;
         *shouldDraw = true;
-        actor->flags &= ~ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED;
+        actor->flags &= ~(ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED | ACTOR_FLAG_OCARINA_EXTENDED_ZONE);
         return true;
     }
 
@@ -3016,10 +3030,15 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
 
     // Some actors have a really short forward value, so we need to add to it before the multiplier to increase the
     // final strength of the forward culling
-    f32 adder = (actor->uncullZoneForward < 500) ? 1000.0f : 0.0f;
+    // Ocarina Mobile: antes, ator com forward curto ganhava
+    // (forward + 1000) * multiplier: em 2x, um ator de 400 virava
+    // 2800 (7x o alcance original, nao 2x), ligando a vila inteira
+    // de uma vez. Agora o acrescimo e proporcional: forward*mult
+    // + 500*(mult-1) para forward curto.
+    f32 adder = (actor->uncullZoneForward < 500) ? 500.0f * (multiplier - 1) : 0.0f;
 
     if ((projectedPos->z > -actor->uncullZoneScale) &&
-        (projectedPos->z < (((actor->uncullZoneForward + adder) * multiplier) + actor->uncullZoneScale))) {
+        (projectedPos->z < ((actor->uncullZoneForward * multiplier) + adder + actor->uncullZoneScale))) {
         clampedProjectedW = (projectedW < 1.0f) ? 1.0f : 1.0f / projectedW;
 
         f32 ratioAdjusted = 1.0f;
@@ -3091,6 +3110,7 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
             // zona estendida. Era custo de CPU puro na Vila dos Kokiri
             // com distancia 2x/3x/5x, sem nenhum ganho visual.
             *shouldUpdate = (actor->category != ACTORCAT_PROP);
+            actor->flags |= ACTOR_FLAG_OCARINA_EXTENDED_ZONE;
             return true;
         }
     }
@@ -3131,10 +3151,14 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
         actor = actorListEntry->head;
 
         while (actor != NULL) {
-            char* actorName = ActorDB_Retrieve(actor->id)->name;
+            // Strings de debug na display list: pular para ator so
+            // da zona estendida (sao centenas por quadro interpolado).
+            if (!(actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE)) {
+                char* actorName = ActorDB_Retrieve(actor->id)->name;
 
-            gDPNoOpString(POLY_OPA_DISP++, actorName, i);
-            gDPNoOpString(POLY_XLU_DISP++, actorName, i);
+                gDPNoOpString(POLY_OPA_DISP++, actorName, i);
+                gDPNoOpString(POLY_XLU_DISP++, actorName, i);
+            }
 
             HREG(66) = i;
 
@@ -3165,12 +3189,9 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
                     // aplicada em Actor_UpdateAll.
                     if (shipShouldDraw) {
                         actor->flags |= ACTOR_FLAG_INSIDE_CULLING_VOLUME;
-                        if (!shipShouldUpdate &&
-                            !(actor->flags & ACTOR_FLAG_OCARINA_DRAW_ONLY_EXTENDED)) {
-                            actor->flags |= ACTOR_FLAG_OCARINA_EXTENDED_ZONE;
-                        } else {
-                            actor->flags &= ~ACTOR_FLAG_OCARINA_EXTENDED_ZONE;
-                        }
+                        // ACTOR_FLAG_OCARINA_EXTENDED_ZONE e marcada em
+                        // Ship_CalcShouldDrawAndUpdateEx (so zona
+                        // estendida, qualquer categoria).
                     } else {
                         actor->flags &= ~(ACTOR_FLAG_INSIDE_CULLING_VOLUME |
                                           ACTOR_FLAG_OCARINA_EXTENDED_ZONE |

@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.0.0 — primeira versão oficial (2026-12-30)
+
+Saímos da beta: esta é a primeira versão oficial do Ocarina Mobile,
+por César Davi, com apoio de Muse, GPT e Gemini, baseada no
+Ship of Harkinian.
+
+### O que tem nesta versão
+
+- **Slowdown da Vila dos Kokiri corrigido**: a distância de
+  renderização 2x não era 2x para todo mundo — ator de alcance curto
+  ganhava até 7 vezes o alcance e a vila inteira ligava de uma vez.
+  Agora o alcance é proporcional de verdade, NPC longe atualiza
+  espaçado sem congelar e a decoração distante não religa todas as
+  luzes por ator. Os Kokiri continuam aparecendo de longe em 2x.
+  Desenhar a vila inteira de longe com muitos mods/texturas HD ainda
+  tem custo real: a prova é a velocidade % no painel, no aparelho.
+- **Tela cheia em tudo**: tela inicial, Configurações e jogo sem a
+  barra de notificações (horário, Wi-Fi) e sem a barra de navegação.
+  Arrastar da borda mostra as barras por instantes e elas somem
+  sozinhas. Telas do próprio Android (permissão, seletor de arquivo)
+  podem mostrar as barras enquanto estão abertas.
+- **Vulkan e OpenGL juntos no mesmo aplicativo**: um aplicativo só,
+  sem versão separada. A escolha é nas Configurações → Gráficos:
+  OpenGL ES é o padrão estável e a Vulkan é MUITO EXPERIMENTAL — se
+  ela falhar no aparelho, o jogo volta sozinho para o OpenGL ES, sem
+  tela preta.
+- **Música ambiente original embutida**: toca só no menu do
+  launcher, em loop com fade no final e ao reiniciar, bem baixinha
+  (15% do volume original, fixo). Em Configurações → Volume tem só o
+  interruptor para ligar e desligar. Pausa ao iniciar o jogo e
+  retoma ao voltar.
+- **Assinatura própria**: o aplicativo é assinado com a chave do
+  César, então as próximas atualizações instalam por cima, sem
+  desinstalar. Quem vem da beta precisa desinstalar uma última vez
+  (a assinatura mudou): exporte o backup em Arquivos do jogo →
+  Saves antes, instale a 1.0 e importe o backup se precisar.
+- **Backup dos saves**: em Arquivos do jogo, exportar e importar os
+  saves em um arquivo ZIP, com confirmação e cópia de segurança
+  automática antes de importar.
+- **Câmera normal**: arrastar para baixo olha para baixo, no toque e
+  no controle físico, com a opção de inverter desligada. Ligar o
+  inverter inverte de verdade.
+- **Interface adaptativa**: a tela inicial cabe inteira na tela do
+  aparelho, sem rolar e sem cortar, em celular e tablet, com o
+  mesmo desenho Liquid Glass.
+- E tudo que já estava aprovado continua igual: controles touch e
+  físicos, FPS até 120, mods/texturas, autosave a cada 1 minuto,
+  pular cutscenes, segurar para acelerar diálogos e painel de
+  desempenho com a velocidade do jogo em %.
+
+### Avisos honestos
+
+- Sem ROM incluída: cada pessoa fornece seus próprios arquivos de jogo.
+- A Vulkan é muito experimental e só o teste em aparelho confirma
+  como ela se comporta em cada celular; o OpenGL ES continua o
+  padrão estável.
+
 ## 0.2.0-beta — segunda beta (2026-12-30)
 
 Correções a partir do teste da beta 0.1 no aparelho (Galaxy S20 FE).

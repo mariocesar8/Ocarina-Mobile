@@ -24,6 +24,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -40,6 +43,11 @@ import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -87,7 +95,7 @@ public class LauncherActivity extends Activity {
     private static final int COLOR_MUTED = Color.argb(215, 205, 220, 205);
     private static final int COLOR_OK = Color.rgb(150, 230, 170);
     private static final int COLOR_MISSING = Color.rgb(255, 190, 140);
-    private static final String APP_VERSION = "0.2.0-beta";
+    private static final String APP_VERSION = "1.0.0";
 
     private String currentScreen = "home";
     // Tela do conteúdo atualmente exibido e sua rolagem: ao reconstruir a
@@ -111,9 +119,58 @@ public class LauncherActivity extends Activity {
     private String currentVideoSource;
     private boolean activityResumed;
 
+    // Música ambiente original, embutida no APK (assets/musica.m4a):
+    // loop baixinho só no launcher, com fade-in/out. Mecânica reativada
+    // do histórico (1fedad9), adaptada: sem seletor de arquivo, a música
+    // já vem no aplicativo e toca para todo mundo. O loop NÃO usa o
+    // looping nativo do MediaPlayer (emenda com corte seco): um monitor
+    // observa a posição, faz fade-out nos últimos segundos e, ao
+    // terminar, reinicia do começo com fade-in — emenda suave.
+    private static final long MUSIC_LOOP_FADE_MS = 2000;
+    private static final long MUSIC_LOOP_MONITOR_MS = 200;
+    private MediaPlayer musicPlayer;
+    private boolean musicPrepared;
+    private boolean musicExtracting;
+    private boolean musicLoopFadeOutActive;
+    private float musicVolumeNow;
+    private float musicDuckFactor = 1f;
+    private final Handler musicFadeHandler = new Handler(Looper.getMainLooper());
+    private Runnable musicFadeStep;
+    private final Runnable musicLoopMonitor = new Runnable() {
+        @Override
+        public void run() {
+            checkAmbientMusicLoopSeam();
+        }
+    };
+    private AudioManager audioManager;
+    private AudioFocusRequest musicFocusRequest;
+    private boolean musicFocusHeld;
+    private final AudioManager.OnAudioFocusChangeListener musicFocusListener =
+            change -> {
+                if (change == AudioManager.AUDIOFOCUS_LOSS
+                        || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    musicFocusHeld = false;
+                    pauseAmbientMusicNow();
+                } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                    musicDuckFactor = 0.25f;
+                    applyMusicVolume();
+                } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                    musicDuckFactor = 1f;
+                    musicFocusHeld = true;
+                    if (activityResumed) {
+                        refreshAmbientMusic();
+                    }
+                }
+            };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Tela cheia de verdade também na interface inicial: barra de
+        // notificações (horário, Wi-Fi) e de navegação escondidas em
+        // todo o aplicativo, igual ao jogo (MainActivity). Antes do
+        // setContentView para a primeira tela já nascer em tela cheia.
+        setupImmersiveMode();
         // Migra a pasta antiga para OcarinaMobile antes de qualquer uso.
         OcarinaData.resolveDataRoot(this);
         // Beta 0.2: câmera/mira normais por padrão (migração única).
@@ -125,23 +182,117 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Voltou do jogo, de permissão ou do seletor de arquivo: as
+        // barras podem ter reaparecido, tela cheia de novo.
+        applyImmersiveMode();
         activityResumed = true;
         // Atualiza status (arquivos/mods) ao voltar do jogo ou de outra tela.
         showScreen(currentScreen);
         refreshBackgroundVideo();
+        refreshAmbientMusic();
     }
 
     @Override
     protected void onPause() {
         activityResumed = false;
         pauseBackgroundVideo();
+        // Fade-out curto e pausa ao sair do launcher/iniciar o jogo.
+        fadeOutAmbientMusic();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         releaseBackgroundVideo();
+        releaseAmbientMusic();
         super.onDestroy();
+    }
+
+    // ------------------------------------------------ Tela cheia (immersive)
+    // Mesmo comportamento do jogo (MainActivity): barra de notificações
+    // e de navegação escondidas; arrastar da borda mostra as barras por
+    // instantes e elas somem sozinhas. O tema do launcher não é
+    // fullscreen, por isso a barra de notificações aparecia na tela
+    // inicial. Esconder uma vez só não basta: voltar de permissão,
+    // seletor de arquivo, diálogo ou do jogo pode trazer as barras de
+    // volta, então reaplicamos ao retomar foco/resume e vigiamos os
+    // insets: se as barras reaparecerem com o launcher em foco,
+    // escondemos de novo. Nada aqui intercepta toque nem muda o
+    // desenho: o conteúdo só passa a ocupar a tela inteira, e a escala
+    // adaptativa (uiScale) continua valendo do mesmo jeito.
+
+    private final Handler immersiveHandler =
+            new Handler(Looper.getMainLooper());
+    private final Runnable rehideSystemBars = this::applyImmersiveMode;
+
+    private void setupImmersiveMode() {
+        // Conteúdo até as bordas da tela (inclusive sob o recorte da
+        // câmera): sem isto, mostrar/esconder as barras redimensiona a
+        // interface e o layout adaptativo fica pulando de tamanho.
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        View decor = getWindow().getDecorView();
+        // Só observamos os insets, sem consumir (o layout não muda).
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
+            boolean visible = insets.isVisible(
+                    WindowInsetsCompat.Type.statusBars()
+                            | WindowInsetsCompat.Type.navigationBars());
+            if (!visible) {
+                immersiveHandler.removeCallbacks(rehideSystemBars);
+            } else if (hasWindowFocus()) {
+                // Arrastar da borda: as barras são temporárias e somem
+                // sozinhas; o atraso é só rede de segurança.
+                immersiveHandler.removeCallbacks(rehideSystemBars);
+                immersiveHandler.postDelayed(rehideSystemBars, 2500);
+            }
+            return insets;
+        });
+        applyImmersiveMode();
+    }
+
+    private void applyImmersiveMode() {
+        getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            if (params.layoutInDisplayCutoutMode
+                    != WindowManager.LayoutParams
+                            .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                params.layoutInDisplayCutoutMode = WindowManager
+                        .LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(params);
+            }
+        }
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(),
+                        getWindow().getDecorView());
+        // Arrastar da borda mostra as barras por instantes (para ver
+        // horário/sair) e elas somem sozinhas, como no jogo.
+        controller.setSystemBarsBehavior(WindowInsetsControllerCompat
+                .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        controller.hide(WindowInsetsCompat.Type.systemBars());
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // Android 10 e anteriores: immersive sticky pelas flags
+            // clássicas (o controller acima já cobre, isto garante o
+            // layout sob as barras nessas versões).
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            // Voltou de diálogo/permissão/seletor/outra tela: tela
+            // cheia de novo.
+            applyImmersiveMode();
+        }
     }
 
     private FrameLayout buildLayers() {
@@ -402,6 +553,342 @@ public class LauncherActivity extends Activity {
             videoPlayer = null;
         }
         currentVideoSource = null;
+    }
+
+    // ---------------------------------------------------- Música ambiente
+    // Música original embutida em assets/musica.m4a. Toca inteira e
+    // fica em loop, bem baixinho, só no launcher: fade-in ao abrir,
+    // fade-out nos últimos segundos e fade-in ao reiniciar (emenda
+    // suave, sem corte seco), fade-out ao iniciar o jogo ou sair,
+    // pausa em onPause, retoma em onResume, libera em onDestroy.
+    // Desligada nas Configurações = silêncio, custo zero.
+    // O asset pode estar comprimido no APK; extrai uma vez para o cache
+    // (nome com a versão), como o vídeo de fundo. Foco de áudio
+    // transitório que permite "duck": se outro app assumir o áudio,
+    // pausa sem brigar e retoma quando o foco voltar.
+
+    private float ambientMusicTargetVolume() {
+        // Volume fixo, bem baixinho: 15% do volume original do
+        // arquivo. Sem controle de volume — só ligar/desligar.
+        return OcarinaData.AMBIENT_MUSIC_VOLUME_FRACTION;
+    }
+
+    private void refreshAmbientMusic() {
+        boolean enabled = OcarinaData.prefs(this).getBoolean(
+                OcarinaData.PREF_AMBIENT_MUSIC_ENABLED, true);
+        if (!enabled) {
+            stopAmbientMusic();
+            return;
+        }
+        if (musicPlayer != null) {
+            if (activityResumed && musicPrepared) {
+                startAmbientMusicWithFadeIn();
+            }
+            return;
+        }
+        if (musicExtracting) {
+            return;
+        }
+        musicExtracting = true;
+        new Thread(() -> {
+            File extracted = extractBundledAmbientMusic();
+            runOnUiThread(() -> {
+                musicExtracting = false;
+                boolean stillEnabled = OcarinaData.prefs(this).getBoolean(
+                        OcarinaData.PREF_AMBIENT_MUSIC_ENABLED, true);
+                if (extracted != null && stillEnabled && musicPlayer == null) {
+                    startAmbientMusicPlayer(extracted);
+                }
+            });
+        }).start();
+    }
+
+    private File extractBundledAmbientMusic() {
+        File extracted = new File(getCacheDir(),
+                "musica-asset-" + APP_VERSION + ".m4a");
+        if (extracted.isFile() && extracted.length() > 0) {
+            return extracted;
+        }
+        try (InputStream in = getAssets().open(OcarinaData.AMBIENT_MUSIC_ASSET);
+             OutputStream out = new FileOutputStream(extracted)) {
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+            return extracted.length() > 0 ? extracted : null;
+        } catch (Exception e) {
+            Log.w(TAG, "Não foi possível extrair a música ambiente embutida", e);
+            return null;
+        }
+    }
+
+    private void startAmbientMusicPlayer(File sourceFile) {
+        try {
+            MediaPlayer player = new MediaPlayer();
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build());
+            player.setDataSource(sourceFile.getAbsolutePath());
+            // Sem looping nativo: o reinício é manual, com fade-out no
+            // final e fade-in ao recomeçar (ver monitor da emenda).
+            player.setLooping(false);
+            player.setVolume(0f, 0f);
+            player.setOnPreparedListener(mp -> {
+                musicPrepared = true;
+                if (activityResumed) {
+                    startAmbientMusicWithFadeIn();
+                }
+            });
+            player.setOnCompletionListener(mp -> onAmbientMusicCompleted(mp));
+            player.setOnErrorListener((mp, what, extra) -> {
+                Log.w(TAG, "Erro na música ambiente (" + what + "/" + extra
+                        + "); silêncio no launcher.");
+                stopAmbientMusic();
+                return true;
+            });
+            musicPlayer = player;
+            musicPrepared = false;
+            musicVolumeNow = 0f;
+            player.prepareAsync();
+        } catch (Exception e) {
+            Log.w(TAG, "Não foi possível abrir a música ambiente.", e);
+            stopAmbientMusic();
+        }
+    }
+
+    private boolean requestMusicAudioFocus() {
+        if (musicFocusHeld) {
+            return true;
+        }
+        if (audioManager == null) {
+            audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        }
+        if (audioManager == null) {
+            return true;
+        }
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (musicFocusRequest == null) {
+                musicFocusRequest = new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setOnAudioFocusChangeListener(musicFocusListener)
+                        .build();
+            }
+            result = audioManager.requestAudioFocus(musicFocusRequest);
+        } else {
+            result = audioManager.requestAudioFocus(musicFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+        }
+        musicFocusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        return musicFocusHeld;
+    }
+
+    private void abandonMusicAudioFocus() {
+        if (audioManager != null && musicFocusHeld) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    && musicFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(musicFocusRequest);
+            } else {
+                audioManager.abandonAudioFocus(musicFocusListener);
+            }
+        }
+        musicFocusHeld = false;
+        musicDuckFactor = 1f;
+    }
+
+    private void applyMusicVolume() {
+        if (musicPlayer != null) {
+            float volume = Math.max(0f, Math.min(
+                    OcarinaData.AMBIENT_MUSIC_VOLUME_FRACTION,
+                    musicVolumeNow * musicDuckFactor));
+            try {
+                musicPlayer.setVolume(volume, volume);
+            } catch (IllegalStateException ignored) {
+            }
+        }
+    }
+
+    private void cancelMusicFade() {
+        if (musicFadeStep != null) {
+            musicFadeHandler.removeCallbacks(musicFadeStep);
+            musicFadeStep = null;
+        }
+    }
+
+    /** Fade suave do volume atual até o alvo, em passos de 50 ms. */
+    private void fadeMusicTo(float target, long durationMs, Runnable onDone) {
+        cancelMusicFade();
+        final float start = musicVolumeNow;
+        final long startTime = System.currentTimeMillis();
+        musicFadeStep = new Runnable() {
+            @Override
+            public void run() {
+                float fraction = durationMs <= 0 ? 1f
+                        : Math.min(1f, (System.currentTimeMillis() - startTime)
+                                / (float) durationMs);
+                musicVolumeNow = start + (target - start) * fraction;
+                applyMusicVolume();
+                if (fraction < 1f) {
+                    musicFadeHandler.postDelayed(this, 50);
+                } else {
+                    musicFadeStep = null;
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                }
+            }
+        };
+        musicFadeHandler.post(musicFadeStep);
+    }
+
+    private void scheduleMusicLoopMonitor() {
+        musicFadeHandler.removeCallbacks(musicLoopMonitor);
+        musicFadeHandler.postDelayed(musicLoopMonitor, MUSIC_LOOP_MONITOR_MS);
+    }
+
+    private void cancelMusicLoopMonitor() {
+        musicFadeHandler.removeCallbacks(musicLoopMonitor);
+        musicLoopFadeOutActive = false;
+    }
+
+    /**
+     * Emenda do loop: perto do final, fade-out até o silêncio no tempo
+     * que resta da música. O reinício com fade-in fica no
+     * OnCompletionListener. Roda só enquanto a música toca.
+     */
+    private void checkAmbientMusicLoopSeam() {
+        if (musicPlayer == null || !musicPrepared) {
+            return;
+        }
+        try {
+            if (!musicPlayer.isPlaying()) {
+                return;
+            }
+            int duration = musicPlayer.getDuration();
+            int position = musicPlayer.getCurrentPosition();
+            if (duration > 0 && !musicLoopFadeOutActive) {
+                long remainingMs = (long) duration - position;
+                if (remainingMs <= MUSIC_LOOP_FADE_MS) {
+                    musicLoopFadeOutActive = true;
+                    fadeMusicTo(0f, Math.max(remainingMs, 1), null);
+                }
+            }
+        } catch (IllegalStateException ignored) {
+            return;
+        }
+        scheduleMusicLoopMonitor();
+    }
+
+    /** Terminou de tocar inteira: volta ao começo e entra com fade-in. */
+    private void onAmbientMusicCompleted(MediaPlayer mp) {
+        cancelMusicLoopMonitor();
+        if (musicPlayer != mp) {
+            return;
+        }
+        // Deixa já posicionada no começo: se o launcher estiver pausado
+        // ou a música desligada, o próximo start toca do início.
+        try {
+            mp.seekTo(0);
+        } catch (IllegalStateException ignored) {
+        }
+        boolean enabled = OcarinaData.prefs(this).getBoolean(
+                OcarinaData.PREF_AMBIENT_MUSIC_ENABLED, true);
+        if (!enabled || !activityResumed || !requestMusicAudioFocus()) {
+            musicVolumeNow = 0f;
+            applyMusicVolume();
+            return;
+        }
+        try {
+            musicVolumeNow = 0f;
+            applyMusicVolume();
+            mp.start();
+        } catch (IllegalStateException ignored) {
+            return;
+        }
+        fadeMusicTo(ambientMusicTargetVolume(), MUSIC_LOOP_FADE_MS, null);
+        scheduleMusicLoopMonitor();
+    }
+
+    private void startAmbientMusicWithFadeIn() {
+        if (musicPlayer == null || !musicPrepared || !activityResumed) {
+            return;
+        }
+        if (!requestMusicAudioFocus()) {
+            return;
+        }
+        try {
+            if (!musicPlayer.isPlaying()) {
+                musicVolumeNow = 0f;
+                applyMusicVolume();
+                musicPlayer.start();
+            }
+        } catch (IllegalStateException ignored) {
+            return;
+        }
+        // Não desfaz o fade-out da emenda do loop se ele já começou.
+        if (!musicLoopFadeOutActive) {
+            fadeMusicTo(ambientMusicTargetVolume(), 1200, null);
+        }
+        scheduleMusicLoopMonitor();
+    }
+
+    /** Fade-out curto e pausa (iniciar o jogo, sair do launcher). */
+    private void fadeOutAmbientMusic() {
+        if (musicPlayer == null || !musicPrepared) {
+            return;
+        }
+        boolean playing;
+        try {
+            playing = musicPlayer.isPlaying();
+        } catch (IllegalStateException e) {
+            playing = false;
+        }
+        if (!playing) {
+            return;
+        }
+        cancelMusicLoopMonitor();
+        fadeMusicTo(0f, 600, this::pauseAmbientMusicNow);
+    }
+
+    private void pauseAmbientMusicNow() {
+        cancelMusicLoopMonitor();
+        cancelMusicFade();
+        if (musicPlayer != null) {
+            try {
+                if (musicPlayer.isPlaying()) {
+                    musicPlayer.pause();
+                }
+            } catch (IllegalStateException ignored) {
+            }
+        }
+        musicVolumeNow = 0f;
+        applyMusicVolume();
+    }
+
+    private void stopAmbientMusic() {
+        cancelMusicLoopMonitor();
+        cancelMusicFade();
+        if (musicPlayer != null) {
+            try {
+                musicPlayer.release();
+            } catch (Exception ignored) {
+            }
+            musicPlayer = null;
+        }
+        musicPrepared = false;
+        musicVolumeNow = 0f;
+        abandonMusicAudioFocus();
+    }
+
+    private void releaseAmbientMusic() {
+        stopAmbientMusic();
     }
 
     @Override
@@ -666,6 +1153,7 @@ public class LauncherActivity extends Activity {
         // O vídeo de fundo é só do launcher: para antes de abrir o jogo
         // (onPause também pausa, mas aqui é explícito e imediato).
         pauseBackgroundVideo();
+        fadeOutAmbientMusic();
         // Garante que o menu interno do motor nao comece aberto (o estado
         // fica gravado no config; as configuracoes vivem neste launcher).
         OcarinaData.setCVarInt(this, "gOpenWindows.Menu", 0);
@@ -1108,6 +1596,24 @@ public class LauncherActivity extends Activity {
         root.addView(header("Configurações",
                 "Opções reais do motor. Valem na próxima abertura do jogo."));
         root.addView(spacer(12));
+
+        // Primeira abertura, sem permissão de armazenamento: as opções
+        // vivem no arquivo do motor na pasta do jogo, que ainda não é
+        // gravável — tocar parecia não fazer nada (a tela redesenhava
+        // com o valor antigo). Avisar e oferecer o botão, como em
+        // Arquivos do jogo, em vez de deixar a tela "bugada".
+        if (!OcarinaData.hasStoragePermission()) {
+            LinearLayout permissionCard = card();
+            permissionCard.addView(text("Permissão de armazenamento pendente: "
+                    + "permita o acesso para as opções abaixo serem salvas.",
+                    14, COLOR_MISSING, false));
+            permissionCard.addView(spacer(10));
+            Button permission = primaryButton("Permitir acesso ao armazenamento");
+            permission.setOnClickListener(v -> requestStoragePermission());
+            permissionCard.addView(permission);
+            root.addView(permissionCard);
+            root.addView(spacer(14));
+        }
 
         // Ordem das secoes (pedido do Cesar): Graficos (VSync junto) ->
         // Controles -> Jogabilidade -> Volume -> Exportar log por ultimo.
@@ -1737,6 +2243,22 @@ public class LauncherActivity extends Activity {
             }
         });
         audioCard.addView(seek);
+        audioCard.addView(spacer(8));
+        boolean musicEnabled = OcarinaData.prefs(this)
+                .getBoolean(OcarinaData.PREF_AMBIENT_MUSIC_ENABLED, true);
+        audioCard.addView(switchInline("Música ambiente",
+                "Música original do Ocarina Mobile, baixinho e em loop, "
+                        + "só neste menu", musicEnabled,
+                checked -> {
+                    OcarinaData.prefs(this).edit()
+                            .putBoolean(OcarinaData.PREF_AMBIENT_MUSIC_ENABLED, checked)
+                            .apply();
+                    if (checked) {
+                        refreshAmbientMusic();
+                    } else {
+                        fadeOutAmbientMusic();
+                    }
+                }));
         root.addView(audioCard);
         root.addView(spacer(10));
 

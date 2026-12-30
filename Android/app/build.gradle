@@ -1,6 +1,6 @@
 def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY');
 def buildAsApplication = !buildAsLibrary
-def androidAppVersionName = "0.2.0-beta"
+def androidAppVersionName = "1.0.0"
 def sohConfigFile = (project.findProperty('sohConfigFile') ?: "shipofharkinian.json").toString()
 // Ocarina Mobile: um aplicativo so, OpenGL ES (padrao estavel) e Vulkan
 // (MUITO EXPERIMENTAL) juntos no mesmo APK; a escolha e do usuario no
@@ -38,7 +38,7 @@ android {
         }
         minSdkVersion 24
         targetSdkVersion 33
-        versionCode 18
+        versionCode 19
         versionName androidAppVersionName
     }
     signingConfigs {
