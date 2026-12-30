@@ -2,7 +2,7 @@ diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileIm
 index 839343b..de9708d 100644
 --- a/src/ship/port/mobile/MobileImpl.cpp
 +++ b/src/ship/port/mobile/MobileImpl.cpp
-@@ -125,31 +125,59 @@ void Ship::Mobile::InjectMenuNavKeys() {
+@@ -125,31 +125,65 @@ void Ship::Mobile::InjectMenuNavKeys() {
  
  static std::atomic<float> sTouchCamX{0.0f};
  static std::atomic<float> sTouchCamY{0.0f};
@@ -11,6 +11,12 @@ index 839343b..de9708d 100644
  static std::atomic<bool> sFreeLookTouchEnabled{false};
  static std::atomic<bool> sTouchItemButtonPulse{false};
  static std::atomic<bool> sTouchItemButtonHeld{false};
++// NDK libc++ has no atomic<float>::fetch_add; accumulate with a CAS loop.
++static void AddTouchCamDelta(std::atomic<float>& target, float value) {
++    float current = target.load(std::memory_order_relaxed);
++    while (!target.compare_exchange_weak(current, current + value, std::memory_order_relaxed)) {
++    }
++}
  
  extern "C" void JNICALL Java_com_dishii_soh_MainActivity_setCameraState(JNIEnv* env, jobject obj, jint axis, jfloat value) {
 +    // Ocarina Mobile: value is a per-event drag delta (dp * sensitivity
@@ -20,10 +26,10 @@ index 839343b..de9708d 100644
 +    // and dragging barely moved it, even at 200% sensitivity.
      if (axis == 0) {
 -        sTouchCamX.store(value);
-+        sTouchCamX.fetch_add(value);
++        AddTouchCamDelta(sTouchCamX, value);
      } else if (axis == 1) {
 -        sTouchCamY.store(value);
-+        sTouchCamY.fetch_add(value);
++        AddTouchCamDelta(sTouchCamY, value);
 +    }
 +}
 +
