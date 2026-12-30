@@ -1,36 +1,50 @@
-# Ocarina Mobile
+<p align="center"><img src="docs/logo.svg" alt="Ocarina Mobile" width="220"></p>
+
+# Ocarina Mobile — 0.1.0-beta
 
 Uma experiência Android própria para jogar **The Legend of Zelda: Ocarina of Time** no celular, com interface feita para o Android, foco em desempenho, estabilidade e eficiência energética.
 
-> **Estado do projeto: alpha, em desenvolvimento ativo.** Ainda não há versão pública publicada. A distribuição será por APK, sem Play Store.
+> **Estado do projeto: primeira beta (0.1).** Saímos da alpha; a 1.0 fica para a primeira versão oficial. A distribuição será por APK, sem Play Store. Ainda não há release pública publicada.
+
+> Este port é totalmente baseado no Ship of Harkinian (SoH). É graças ao trabalho deles que consegui modificar o jogo, deixar ele com cara de Android — a cara que a gente estava precisando — e melhorar o desempenho também, algo de que gostei bastante.
+
+**Ocarina Mobile** — por **César Davi**, com apoio de Muse, GPT e Gemini.
 
 ## O que é
 
-O Ocarina Mobile não é só uma troca de nome: é um aplicativo Android com tela inicial própria, separada da tela de execução do jogo, construído sobre um motor de código aberto já existente e otimizado para Android (veja Créditos e licenças). Todas as configurações essenciais são feitas no launcher, antes de iniciar o jogo — o usuário não precisa da interface interna do motor.
+O Ocarina Mobile não é só uma troca de nome: é um aplicativo Android com tela inicial própria, separada da tela de execução do jogo, construído sobre o motor de código aberto do [Ship of Harkinian](https://github.com/HarbourMasters/Shipwright) e otimizado para Android (veja Créditos e licenças). Todas as configurações essenciais são feitas no launcher, antes de iniciar o jogo — o usuário não precisa da interface interna do motor.
 
-## Destaques
+## Destaques da beta 0.1
 
-- **Launcher próprio em modo horizontal**, com visual temático de Ocarina of Time em estilo vidro translúcido (Liquid Glass), ícone de ocarina minimalista e vídeo de fundo opcional selecionável pelo usuário, com opção de desativar nas Configurações.
-- **Botão principal inteligente**: mostra **INICIAR JOGO** quando está tudo pronto e **SELECIONAR ROM** quando ainda falta o arquivo do jogo.
-- **Desempenho**: motor compilado com otimização também nas builds de teste, pedido de modo de tela de 90/120 Hz ao Android e extração dos dados do jogo com reaproveitamento (não re-extrai a cada abertura).
-- **FPS configurável no launcher**: 30, 60, 90 e 120 FPS por interpolação — a simulação do jogo não é acelerada, e o resultado real depende da tela e do hardware do aparelho.
-- **Gráficos no launcher**: resolução interna (50–150%), MSAA e VSync ligados nas configurações reais do motor.
-- **API gráfica**: **OpenGL ES** é o padrão estável. **Vulkan (MUITO EXPERIMENTAL)** está em desenvolvimento como opção no launcher, com retorno automático para OpenGL ES se algo falhar. A Vulkan ainda não foi validada em aparelho — não é recomendada para jogar por enquanto.
-- **Texturas e mods**: pacotes `.o2r` na pasta `mods`, ativáveis pelo launcher, incluindo suporte a texturas alternativas.
-- **Controles**: touchscreen personalizável (layouts de botões, stick flutuante, câmera por toque) e controles físicos via SDL. O botão Voltar não abre menu interno durante o jogo.
-- **Pasta de dados própria**: tudo fica em `/storage/emulated/0/OcarinaMobile` (saves, mods, configurações e dados extraídos), com botão no app para abrir a pasta raiz.
+- **Launcher próprio adaptativo** em modo horizontal, visual Liquid Glass temático, vídeo de fundo original "Uma noite em Hyrule" e grade de opções que cabe na tela toda sem rolar.
+- **Preparação e extração na tela inicial**: barrinha de progresso no launcher, em segundo plano com notificação; INICIAR JOGO só libera com tudo pronto.
+- **Arquivos do jogo e Texturas/Mods juntos**: abrir a pasta do jogo, selecionar/trocar/excluir ROM, várias ROMs escolhíveis e chave única que carrega tudo da pasta `mods`.
+- **Desempenho**: motor compilado com otimização, modo de tela de 90/120 Hz, distância de renderização com Kokiri visíveis de longe e menos slowdown.
+- **FPS configurável**: Original (20), 30, 60, 90 (experimental) e 120 (experimental) por interpolação — a simulação não é acelerada.
+- **Gráficos no launcher**: resolução interna de 50% a 200% mostrando a resolução real, anti-aliasing Off/FXAA/MSAA 2x/MSAA 4x, upscale nítido (experimental), proporção 4:3 / 16:9 / Esticar e VSync.
+- **API gráfica**: **OpenGL ES** é o padrão estável. **Vulkan (MUITO EXPERIMENTAL)** é opção no launcher, com retorno automático para OpenGL ES se algo falhar. A Vulkan ainda não foi validada em aparelho.
+- **Controles touchscreen próprios**: botões só com símbolos, câmera arrastando num retângulo grande até o canto direito, editor de layout, transparência até 10% e botão da Navi.
+- **Controle físico**: mapeamento próprio (analógico direito só câmera, itens no D-pad, L3/R3 travam a mira, X = espada, Y = ação), Start+Select abre as configurações e tela própria de ajustes do controle.
+- **Jogabilidade**: pular cutscenes/diálogos, texto rápido, autosave silencioso a cada 1 minuto, vida dos inimigos, equipamento rápido, minimapa e hacks desligados por padrão.
+- **Painel de desempenho**: FPS, tempo de quadro e velocidade do jogo em % para enxergar slowdown.
+- **Pasta de dados própria**: tudo fica em `/storage/emulated/0/OcarinaMobile` (saves, mods, configurações e dados extraídos).
+
+Novidades completas no [CHANGELOG](https://github.com/mariocesar8/Ocarina-Mobile/blob/feature/android-performance/CHANGELOG.md) da branch de desenvolvimento.
 
 ## Arquivos do jogo
 
-Este projeto **não inclui ROM nem nenhum arquivo protegido por direitos autorais**. Para jogar, o usuário fornece os seus próprios arquivos de jogo, obtidos legalmente. Na primeira abertura, o aplicativo extrai os dados necessários a partir do arquivo selecionado e reaproveita o resultado nas aberturas seguintes.
+Este projeto **não inclui ROM nem nenhum arquivo protegido por direitos autorais**. Para jogar, o usuário fornece os seus próprios arquivos de jogo, obtidos legalmente. Na primeira abertura, o aplicativo prepara e extrai os dados necessários a partir do arquivo selecionado, direto na tela inicial, e reaproveita o resultado nas aberturas seguintes.
 
 ## Estado atual
 
-- Primeiro APK de teste já validado em aparelho real: launcher abrindo, lendo a pasta de dados e iniciando o jogo.
-- Rodada de performance, novo visual do launcher e backend Vulkan experimental implementados e aguardando a próxima compilação de validação.
-- Nenhuma versão foi publicada ainda. Quando houver uma versão, ela será distribuída por APK neste repositório.
+- Primeira beta (0.1.0-beta) em compilação e teste em aparelho real.
+- Nenhuma release foi publicada ainda. Quando houver lançamento, será distribuído por APK neste repositório, com assinatura própria.
 
 ## Créditos e licenças
+
+**Ocarina Mobile** — por **César Davi**, com apoio de Muse, GPT e Gemini.
+
+Este port é totalmente baseado no Ship of Harkinian (SoH). É graças ao trabalho deles que consegui modificar o jogo, deixar ele com cara de Android — a cara que a gente estava precisando — e melhorar o desempenho também, algo de que gostei bastante.
 
 O Ocarina Mobile é construído sobre trabalho de código aberto:
 
