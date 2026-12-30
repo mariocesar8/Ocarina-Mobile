@@ -2,7 +2,9 @@
 
 # Ocarina Mobile — 1.0.0
 
-**Versão 1.0 — primeira versão oficial.**
+**Versão 1.0 — primeira versão oficial, única e definitiva.** Se um dia
+houver atualização, exporte o backup dos saves antes (Arquivos do jogo →
+Saves).
 
 O Ocarina Mobile é uma experiência Android própria para Ocarina of Time:
 launcher temático, desempenho otimizado, FPS até 120, controles touchscreen

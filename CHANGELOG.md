@@ -31,11 +31,10 @@ Ship of Harkinian.
   (15% do volume original, fixo). Em Configurações → Volume tem só o
   interruptor para ligar e desligar. Pausa ao iniciar o jogo e
   retoma ao voltar.
-- **Assinatura própria**: o aplicativo é assinado com a chave do
-  César, então as próximas atualizações instalam por cima, sem
-  desinstalar. Quem vem da beta precisa desinstalar uma última vez
-  (a assinatura mudou): exporte o backup em Arquivos do jogo →
-  Saves antes, instale a 1.0 e importe o backup se precisar.
+- **Versão única e definitiva**: a 1.0 é a versão final do Ocarina
+  Mobile. Se um dia houver atualização, o aviso virá junto pedindo
+  para exportar o backup dos saves antes, em Arquivos do jogo →
+  Saves.
 - **Backup dos saves**: em Arquivos do jogo, exportar e importar os
   saves em um arquivo ZIP, com confirmação e cópia de segurança
   automática antes de importar.
@@ -119,7 +118,8 @@ Build de teste: ainda não é lançamento.
   coisa, mostra o que será substituído, pede confirmação e guarda uma
   cópia automática dos saves atuais em `backups/` antes de importar).
   Nada é apagado sem confirmação e sem cópia.
-- **Assinatura própria do APK**: o build passa a assinar com a chave
+- **Assinatura própria do APK** (cancelada na 1.0, por decisão do
+  César): o build passaria a assinar com a chave
   própria do César quando os secrets dela estão cadastrados no GitHub
   (a chave nunca fica no repositório), inclusive no APK de teste —
   atualização instala por cima, sem desinstalar. Sem os secrets, o

@@ -40,6 +40,7 @@
 #include "fast/interpreter.h"
 #include "ship/Context.h"
 #include "ship/config/ConsoleVariable.h"
+#include "ship/resource/ResourceManager.h"
 #include "ship/resource/factory/ShaderFactory.h"
 #include "spdlog/spdlog.h"
 
