@@ -2,13 +2,11 @@ def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY');
 def buildAsApplication = !buildAsLibrary
 def androidAppVersionName = "0.2.0-beta"
 def sohConfigFile = (project.findProperty('sohConfigFile') ?: "shipofharkinian.json").toString()
-// Ocarina Mobile: Vulkan MUITO EXPERIMENTAL (OpenGL ES e o padrao estavel).
-// Desligada por padrao; ligar somente quando autorizado:
-//   ./gradlew assembleDebug -PocarinaVulkan=ON
-// No GitHub Actions: workflow "Android Debug APK" > Run workflow > marcar
-// "vulkan" (o workflow passa -PocarinaVulkan=ON). Aqui isso vira
-// -DOCARINA_ENABLE_VULKAN=ON/OFF nos arguments do CMake (debug e release).
-def ocarinaVulkan = (project.findProperty('ocarinaVulkan') ?: 'OFF').toString().trim().toUpperCase()
+// Ocarina Mobile: um aplicativo so, OpenGL ES (padrao estavel) e Vulkan
+// (MUITO EXPERIMENTAL) juntos no mesmo APK; a escolha e do usuario no
+// launcher (Configuracoes > Graficos), com fallback para OpenGL ES se a
+// Vulkan falhar. Por isso a Vulkan compila sempre junto (ON por padrao).
+def ocarinaVulkan = (project.findProperty('ocarinaVulkan') ?: 'ON').toString().trim().toUpperCase()
 if (!(ocarinaVulkan in ['ON', 'OFF'])) {
     throw new GradleException("ocarinaVulkan deve ser ON ou OFF (recebido: ${ocarinaVulkan})")
 }

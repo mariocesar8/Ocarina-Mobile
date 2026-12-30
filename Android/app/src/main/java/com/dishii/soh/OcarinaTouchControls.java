@@ -43,7 +43,7 @@ import java.util.Map;
  * touchcontrol_overlay, que fingia ser um controle de Xbox (X/Y/R mortos,
  * D-pad, Back na tela). Aqui só existem as funções reais do jogo:
  *
- *   Espada  = BUTTON_B (1)          Ação    = BUTTON_A (0), só o "A" (brilho dourado se há ação)
+ *   Espada  = BUTTON_B (1)          Ação    = BUTTON_A (0), só o "A"
  *   Mira Z  = AXIS_LT (-4)          Escudo  = AXIS_RT (-5)
  *   Item ◀  = DPAD_LEFT  C-left  Item ▼  = DPAD_DOWN   C-down
  *   Item ▶  = DPAD_RIGHT C-right Ocarina = DPAD_UP     C-up
@@ -132,8 +132,9 @@ public class OcarinaTouchControls extends FrameLayout {
     private static final float STICK_DEADZONE = 0.08f;
     private static final String STICK_ID = "stick";
 
-    // DO_ACTION_* padrão do motor; diferente disso = há ação contextual
-    // e o botão A ganha só o brilho dourado, sem texto (pedido do César).
+    // DO_ACTION_* padrão do motor. O rótulo contextual continua chegando,
+    // mas não muda mais a cor do botão A: César pediu o A como os outros
+    // botões, sem ficar amarelado como se estivesse segurando.
     private static final int ACTION_LABEL_DEFAULT = 10;
 
     private static final class Def {
@@ -1047,8 +1048,9 @@ public class OcarinaTouchControls extends FrameLayout {
     /** Cores {topo, base, borda, texto} do botão no tema atual. */
     private int[] buttonColors(BtnView button) {
         String id = button.def.id;
-        boolean highlightedAction = "action".equals(id)
-                && actionLabel != ACTION_LABEL_DEFAULT;
+        // Sem destaque permanente: mira ligada e ação contextual do A não
+        // mudam a cor (pedido do César). O visual de pressionado é só
+        // enquanto o dedo está no botão, igual aos outros.
         if (theme == OcarinaData.CONTROLS_THEME_N64) {
             int fill;
             int stroke = Color.argb(220, 235, 238, 245);
@@ -1082,15 +1084,6 @@ public class OcarinaTouchControls extends FrameLayout {
                     fill = Color.rgb(52, 56, 62);
                     break;
             }
-            if (highlightedAction) {
-                // Destaque dourado também no tema N64 (ação contextual).
-                fill = Color.rgb(232, 196, 106);
-                stroke = Color.argb(255, 255, 240, 200);
-                text = Color.rgb(74, 54, 4);
-            }
-            if (button.def.kind == KIND_MIRA && button.active) {
-                stroke = Color.WHITE;
-            }
             return new int[]{withAlpha(brighten(fill, 1.25f), 215),
                     withAlpha(brighten(fill, 0.72f), 230), stroke, text};
         }
@@ -1099,13 +1092,6 @@ public class OcarinaTouchControls extends FrameLayout {
         int bottom = Color.argb(175, 10, 38, 34);
         int stroke = Color.argb(220, 232, 196, 106);
         int text = Color.rgb(248, 246, 238);
-        if (highlightedAction || (button.def.kind == KIND_MIRA && button.active)) {
-            // Destaque dourado: ação contextual disponível / mira ligada.
-            top = Color.argb(205, 216, 172, 74);
-            bottom = Color.argb(220, 140, 98, 24);
-            stroke = Color.argb(255, 246, 226, 170);
-            text = Color.rgb(255, 250, 235);
-        }
         return new int[]{top, bottom, stroke, text};
     }
 
@@ -1115,7 +1101,7 @@ public class OcarinaTouchControls extends FrameLayout {
         int bottom = colors[1];
         int stroke = colors[2];
         float strokeDp = 1.5f;
-        if (button.pressed || button.active) {
+        if (button.pressed) {
             top = brighten(top, 1.45f);
             bottom = brighten(bottom, 1.45f);
             strokeDp = 2.5f;

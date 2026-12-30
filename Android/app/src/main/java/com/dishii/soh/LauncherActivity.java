@@ -1240,6 +1240,7 @@ public class LauncherActivity extends Activity {
             OcarinaData.setCVarInt(this, "gSettings.PostFilter", 0);
             postFilter = 0;
         }
+        final int postFilterFinal = postFilter;
         String aaLabel = postFilter == 1 ? "FXAA"
                 : msaa <= 1 ? "desligado" : "MSAA " + msaa + "x";
         gfxCard.addView(text("Anti-aliasing: " + aaLabel, 14, COLOR_TEXT, true));
@@ -1260,7 +1261,7 @@ public class LauncherActivity extends Activity {
                     OcarinaData.setCVarInt(this, "gSettings.PostFilter", 1);
                     OcarinaData.setCVarInt(this, "gSettings.MSAAValue", 1);
                 } else {
-                    if (postFilter == 1) {
+                    if (postFilterFinal == 1) {
                         OcarinaData.setCVarInt(this, "gSettings.PostFilter", 0);
                     }
                     OcarinaData.setCVarInt(this, "gSettings.MSAAValue",
