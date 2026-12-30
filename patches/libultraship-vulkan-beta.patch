@@ -103,20 +103,23 @@ index c121331..a6e9d8a 100644
  #endif
  
      if (use_opengl) {
-@@ -385,6 +399,8 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+@@ -385,6 +399,10 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
  
      if (use_opengl) {
          flags = flags | SDL_WINDOW_OPENGL;
++#ifdef ENABLE_VULKAN
 +    } else if (use_vulkan) {
 +        flags = flags | SDL_WINDOW_VULKAN; // OCARINA_MOBILE_VULKAN_BETA
++#endif
      } else {
          flags = flags | SDL_WINDOW_METAL;
      }
-@@ -408,7 +424,16 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+@@ -408,7 +426,19 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
          posY = 100;
      }
  
 -    if (use_opengl) {
++#ifdef ENABLE_VULKAN
 +    if (use_vulkan) {
 +        // OCARINA_MOBILE_VULKAN_BETA: sem contexto GL/renderer; instance,
 +        // surface e device sao criados em GfxRenderingAPIVulkan::VulkanInit
@@ -126,11 +129,13 @@ index c121331..a6e9d8a 100644
 +            SetFullscreenImpl(true, false);
 +        }
 +        window_impl.Vulkan = { mWnd };
-+    } else if (use_opengl) {
++    } else
++#endif
++    if (use_opengl) {
          SDL_GL_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
  
          if (startFullScreen) {
-@@ -526,6 +551,13 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
+@@ -526,6 +556,13 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
  }
  
  void GfxWindowBackendSDL2::GetDimensions(uint32_t* width, uint32_t* height, int32_t* posX, int32_t* posY) {
@@ -144,7 +149,7 @@ index c121331..a6e9d8a 100644
  #ifdef __APPLE__
      SDL_GetWindowSize(mWnd, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
  #else
-@@ -580,6 +612,26 @@ void GfxWindowBackendSDL2::OnMouseButtonUp(int btn) const {
+@@ -580,6 +617,26 @@ void GfxWindowBackendSDL2::OnMouseButtonUp(int btn) const {
      }
  }
  
@@ -171,7 +176,7 @@ index c121331..a6e9d8a 100644
  void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
      Ship::WindowEvent event_impl;
      event_impl.Sdl = { &event };
-@@ -603,10 +655,35 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
+@@ -603,10 +660,35 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
              mMouseWheelX = event.wheel.x;
              mMouseWheelY = event.wheel.y;
              break;
@@ -207,7 +212,7 @@ index c121331..a6e9d8a 100644
  #ifdef __APPLE__
                      SDL_GetWindowSize(mWnd, &mWindowWidth, &mWindowHeight);
  #else
-@@ -706,6 +783,15 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+@@ -706,6 +788,15 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
  }
  
  void GfxWindowBackendSDL2::SwapBuffersBegin() {
@@ -223,7 +228,7 @@ index c121331..a6e9d8a 100644
      bool nextVsyncEnabled = Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1);
  
      if (mVsyncEnabled != nextVsyncEnabled) {
-@@ -751,7 +837,11 @@ bool GfxWindowBackendSDL2::IsRunning() {
+@@ -751,7 +842,11 @@ bool GfxWindowBackendSDL2::IsRunning() {
  
  void GfxWindowBackendSDL2::Destroy() {
      // TODO: destroy _any_ resources used by SDL
