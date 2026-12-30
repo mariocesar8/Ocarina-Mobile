@@ -1,5 +1,5 @@
 diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
-index 2b81dd1..1ff811e 100644
+index c653d3c..6365117 100644
 --- a/include/ship/port/mobile/MobileImpl.h
 +++ b/include/ship/port/mobile/MobileImpl.h
 @@ -21,6 +21,9 @@ class Mobile {
@@ -13,7 +13,7 @@ index 2b81dd1..1ff811e 100644
      static bool IsTouchItemButtonHeld();
  #endif
 diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
-index a6e9d8a..1276e2d 100644
+index 8d84534..0dd9006 100644
 --- a/src/fast/backends/gfx_sdl2.cpp
 +++ b/src/fast/backends/gfx_sdl2.cpp
 @@ -38,6 +38,9 @@
@@ -26,14 +26,15 @@ index a6e9d8a..1276e2d 100644
  #ifdef ENABLE_VULKAN
  #include "fast/Fast3dWindow.h" // OCARINA_MOBILE_VULKAN_BETA
  #include "fast/interpreter.h"
-@@ -802,6 +805,29 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
+@@ -811,6 +814,30 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+ }
  
-     SyncFramerateWithTime();
-     SDL_GL_SwapWindow(mWnd);
+ void GfxWindowBackendSDL2::SwapBuffersBegin() {
 +#ifdef __ANDROID__
 +    // OCARINA_PERF_STATS: conta quadros apresentados e reporta FPS/tempo
-+    // de frame reais ao painel de desempenho ~2x por segundo. Este e o
-+    // ponto de pacing/apresentacao tambem no caminho Vulkan.
++    // de frame reais ao painel de desempenho ~2x por segundo. Contado na
++    // entrada, antes do retorno antecipado do caminho Vulkan, para o
++    // painel funcionar nos dois backends.
 +    {
 +        static Uint64 sWindowStart = 0;
 +        static int sFrames = 0;
@@ -53,14 +54,14 @@ index a6e9d8a..1276e2d 100644
 +        }
 +    }
 +#endif
- }
- 
- void GfxWindowBackendSDL2::SwapBuffersEnd() {
+ #ifdef ENABLE_VULKAN
+     if (IsVulkanBackend()) {
+         // OCARINA_MOBILE_VULKAN_BETA: present e da swapchain do backend de
 diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
-index 8f262e8..cf48f22 100644
+index 1cd7663..b4421ec 100644
 --- a/src/ship/port/mobile/MobileImpl.cpp
 +++ b/src/ship/port/mobile/MobileImpl.cpp
-@@ -263,4 +263,34 @@ void Ship::Mobile::SetDoActionLabel(int action) {
+@@ -277,4 +277,34 @@ void Ship::Mobile::SetDoActionLabel(int action) {
      sLastDoAction = action;
  }
  

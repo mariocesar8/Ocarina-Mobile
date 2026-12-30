@@ -1,6 +1,7 @@
 package com.dishii.soh;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -47,6 +48,9 @@ import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.ProgressBar;
+import android.os.Handler;
+import android.os.Looper;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -73,7 +77,6 @@ public class LauncherActivity extends Activity {
     private static final String TAG = "OcarinaMobile";
     private static final int REQUEST_IMPORT_ROM = 1001;
     private static final int REQUEST_IMPORT_MOD = 1002;
-    private static final int REQUEST_SELECT_VIDEO = 1003;
 
     // Paleta "noite em Hyrule": verde-azulado profundo, dourado e vidro claro.
     private static final int COLOR_GOLD = Color.rgb(232, 196, 106);
@@ -82,9 +85,18 @@ public class LauncherActivity extends Activity {
     private static final int COLOR_MUTED = Color.argb(215, 205, 220, 205);
     private static final int COLOR_OK = Color.rgb(150, 230, 170);
     private static final int COLOR_MISSING = Color.rgb(255, 190, 140);
-    private static final String APP_VERSION = "0.5.0-alpha";
+    private static final String APP_VERSION = "0.1.0-beta";
 
     private String currentScreen = "home";
+    // Tela do conteúdo atualmente exibido e sua rolagem: ao reconstruir a
+    // mesma tela (ex.: mudar uma configuração), a posição é restaurada em
+    // vez de "teletransportar" para o topo.
+    private String displayedScreen;
+    // Barrinha da tela inicial (preparação/extração em segundo plano).
+    private final Handler homeHandler = new Handler(Looper.getMainLooper());
+    private ProgressBar homeProgressBar;
+    private TextView homeProgressLabel;
+    private String homeStateKey;
 
     // Camadas persistentes: fundo desenhado (base/fallback), vídeo opcional,
     // véu escuro para legibilidade e o conteúdo rolável por cima. Criadas uma
@@ -192,9 +204,22 @@ public class LauncherActivity extends Activity {
     }
 
     private void setScreenContent(View content) {
+        int restoreScrollY = -1;
+        if (currentScreen.equals(displayedScreen)
+                && contentContainer.getChildCount() > 0
+                && contentContainer.getChildAt(0) instanceof ScrollView
+                && content instanceof ScrollView) {
+            restoreScrollY = ((ScrollView) contentContainer.getChildAt(0)).getScrollY();
+        }
         contentContainer.removeAllViews();
         contentContainer.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        displayedScreen = currentScreen;
+        if (restoreScrollY > 0) {
+            final ScrollView scroll = (ScrollView) content;
+            final int y = restoreScrollY;
+            scroll.post(() -> scroll.scrollTo(0, y));
+        }
     }
 
     // ------------------------------------------------------ Vídeo de fundo
@@ -292,7 +317,8 @@ public class LauncherActivity extends Activity {
         try {
             MediaPlayer player = new MediaPlayer();
             player.setDataSource(sourcePath);
-            player.setLooping(true);
+            player.setLooping(OcarinaData.prefs(this)
+                    .getBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_LOOP, true));
             player.setVolume(0f, 0f);
             if (videoSurface != null) {
                 player.setSurface(videoSurface);
@@ -303,6 +329,13 @@ public class LauncherActivity extends Activity {
                 videoOverlay.setVisibility(View.VISIBLE);
                 if (activityResumed) {
                     mp.start();
+                }
+            });
+            player.setOnCompletionListener(mp -> {
+                // Sem loop: tocou uma vez, volta o fundo desenhado.
+                if (!OcarinaData.prefs(this)
+                        .getBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_LOOP, true)) {
+                    stopBackgroundVideo();
                 }
             });
             player.setOnErrorListener((mp, what, extra) -> {
@@ -388,7 +421,7 @@ public class LauncherActivity extends Activity {
         if ("files".equals(screen)) {
             showFiles();
         } else if ("mods".equals(screen)) {
-            showMods();
+            showFiles();
         } else if ("settings".equals(screen)) {
             showSettings();
         } else if ("about".equals(screen)) {
@@ -400,69 +433,236 @@ public class LauncherActivity extends Activity {
 
     // ------------------------------------------------------------ Tela inicial
 
+    /**
+     * Tela inicial adaptativa, sem rolagem: o conteúdo tem largura máxima
+     * legível centralizada (tablet não estica, vídeo respira) e ocupa a
+     * altura toda com espaçadores flexíveis. O botão principal reflete o
+     * estado real: preparar arquivos → selecionar ROM → extraindo (com
+     * barrinha, em segundo plano) → INICIAR JOGO só quando tudo pronto.
+     * O usuário nunca vê a tela de extração antiga do motor.
+     */
     private void showHome() {
         currentScreen = "home";
+        homeHandler.removeCallbacksAndMessages(null);
         LinearLayout root = screenRoot();
+        root.setPadding(sdp(24), sdp(18), sdp(24), sdp(16));
 
-        TextView emblem = text("▲\n▲  ▲", 15, COLOR_GOLD, true);
+        TextView emblem = text("▲\n▲  ▲", Math.round(15 * uiScale()), COLOR_GOLD, true);
         emblem.setGravity(Gravity.CENTER);
         emblem.setLineSpacing(0f, 0.82f);
         emblem.setShadowLayer(dp(10), 0, 0, Color.argb(160, 232, 196, 106));
         root.addView(emblem);
-        root.addView(spacer(8));
+        root.addView(spacer(6));
 
-        TextView title = text("OCARINA MOBILE", 34, COLOR_TEXT, true);
+        TextView title = text("OCARINA MOBILE", Math.round(34 * uiScale()),
+                COLOR_TEXT, true);
         title.setGravity(Gravity.CENTER);
         title.setLetterSpacing(0.14f);
         title.setShadowLayer(dp(14), 0, dp(2), Color.argb(140, 0, 0, 0));
         root.addView(title);
-        root.addView(spacer(12));
+        root.addView(spacer(10));
         root.addView(goldDivider());
-        root.addView(spacer(18));
+        root.addView(flexSpacer());
 
-        // Pronto = dados extraídos (oot.o2r/oot-mq.o2r) ou ROM presente
-        // aguardando a extração da abertura do jogo (OcarinaData.isGameReady).
-        boolean ready = OcarinaData.isGameReady(this);
-        root.addView(simpleStatusCard(ready));
-        root.addView(spacer(18));
+        // ---- Estado e botão principal
+        boolean permission = OcarinaData.hasStoragePermission();
+        boolean prepared = permission && OcarinaPreparation.isPrepared(this);
+        boolean extracted = permission && OcarinaData.hasExtractedGameData(this);
+        File rom = permission ? OcarinaData.findRomFile(this) : null;
+        boolean running = OcarinaPrepareService.running;
+        boolean interrupted = OcarinaPrepareService.wasInterrupted(this);
+        String error = running ? null : OcarinaPrepareService.savedError(this);
+        boolean ready = prepared && extracted && !running;
 
-        // Botão principal dinâmico: pronto inicia o jogo; sem ROM/dados,
-        // abre o seletor de ROM e, após importar, esta tela se atualiza.
-        Button play = primaryButton(ready ? "▶  INICIAR JOGO" : "▤  SELECIONAR ROM");
-        play.setOnClickListener(v -> {
-            if (ready) {
-                startGame();
-            } else {
-                openPicker(REQUEST_IMPORT_ROM);
-            }
-        });
-        root.addView(play);
+        String statusMessage;
+        int statusColor;
+        String buttonLabel;
+        Runnable buttonAction;
+        boolean buttonEnabled = true;
+        if (running) {
+            statusMessage = OcarinaPrepareService.lastWasExtract
+                    ? "Extraindo a ROM…"
+                    : "Preparando arquivos do jogo…";
+            statusColor = COLOR_GOLD_SOFT;
+            buttonLabel = OcarinaPrepareService.lastWasExtract
+                    ? "EXTRAINDO A ROM…" : "PREPARANDO ARQUIVOS…";
+            buttonAction = null;
+            buttonEnabled = false;
+        } else if (!permission) {
+            statusMessage = "○  Permissão de armazenamento pendente";
+            statusColor = COLOR_MISSING;
+            buttonLabel = "PERMITIR ACESSO AO ARMAZENAMENTO";
+            buttonAction = this::requestStoragePermission;
+        } else if (error != null) {
+            statusMessage = "⚠  " + error;
+            statusColor = COLOR_MISSING;
+            buttonLabel = "TENTAR DE NOVO";
+            boolean wasExtract = OcarinaPrepareService.savedWasExtract(this);
+            buttonAction = () -> {
+                OcarinaPrepareService.clearSavedState(this);
+                if (wasExtract && rom != null) {
+                    startExtractService(rom);
+                } else {
+                    startPrepareService();
+                }
+                showHome();
+            };
+        } else if (interrupted) {
+            statusMessage = "○  Preparação interrompida. Toque para retomar.";
+            statusColor = COLOR_MISSING;
+            buttonLabel = "RETOMAR PREPARAÇÃO";
+            buttonAction = () -> {
+                OcarinaPrepareService.clearSavedState(this);
+                if (prepared && rom != null && !extracted) {
+                    startExtractService(rom);
+                } else {
+                    startPrepareService();
+                }
+                showHome();
+            };
+        } else if (!prepared) {
+            statusMessage = "○  Prepare os arquivos do jogo para começar";
+            statusColor = COLOR_MISSING;
+            buttonLabel = "PREPARAR ARQUIVOS DO JOGO";
+            buttonAction = () -> {
+                startPrepareService();
+                showHome();
+            };
+        } else if (!extracted && rom == null) {
+            statusMessage = "○  Selecione uma ROM para começar";
+            statusColor = COLOR_MISSING;
+            buttonLabel = "▤  SELECIONAR ROM";
+            buttonAction = () -> openPicker(REQUEST_IMPORT_ROM);
+        } else if (!extracted) {
+            statusMessage = "○  ROM pronta para extrair: " + rom.getName();
+            statusColor = COLOR_MISSING;
+            buttonLabel = "EXTRAIR ROM";
+            buttonAction = () -> {
+                startExtractService(rom);
+                showHome();
+            };
+        } else {
+            statusMessage = "●  Pronto para iniciar";
+            statusColor = COLOR_OK;
+            buttonLabel = "▶  INICIAR JOGO";
+            buttonAction = this::startGame;
+        }
+        homeStateKey = buttonLabel + "|" + statusMessage;
+
+        LinearLayout statusCard = card();
+        TextView status = text(statusMessage, 16, statusColor, true);
+        status.setGravity(Gravity.CENTER);
+        statusCard.addView(status);
+        if (running) {
+            statusCard.addView(spacer(10));
+            homeProgressBar = new ProgressBar(this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            homeProgressBar.setMax(100);
+            homeProgressBar.setProgress(OcarinaPrepareService.percent);
+            homeProgressBar.setProgressTintList(
+                    ColorStateList.valueOf(COLOR_GOLD));
+            homeProgressBar.setProgressBackgroundTintList(
+                    ColorStateList.valueOf(Color.argb(90, 255, 255, 255)));
+            statusCard.addView(homeProgressBar);
+            homeProgressLabel = text(OcarinaPrepareService.stageText
+                            + "  (" + OcarinaPrepareService.percent + "%)",
+                    13, COLOR_MUTED, false);
+            homeProgressLabel.setGravity(Gravity.CENTER);
+            statusCard.addView(spacer(6));
+            statusCard.addView(homeProgressLabel);
+        } else {
+            homeProgressBar = null;
+            homeProgressLabel = null;
+        }
+        root.addView(statusCard);
         root.addView(spacer(14));
 
-        // Grade 2x2: Configurações | Texturas e Mods /
-        //            Arquivos do jogo | Sobre.
+        Button play = primaryButton(buttonLabel);
+        play.setEnabled(buttonEnabled);
+        if (!buttonEnabled) {
+            play.setAlpha(0.65f);
+        }
+        if (buttonAction != null) {
+            play.setOnClickListener(v -> buttonAction.run());
+        }
+        root.addView(play);
+        root.addView(flexSpacer());
+
+        // Grade: Configurações | Arquivos do jogo (ROM + Texturas/Mods) /
+        //        Sobre (largura toda).
         root.addView(menuRow(
                 menuTile("⚙", "Configurações",
-                        "FPS, gráficos, áudio e controles",
+                        "FPS, gráficos, jogabilidade e controles",
                         v -> showSettings()),
-                menuTile("✦", "Texturas e Mods",
-                        "Pacotes .o2r na pasta mods",
-                        v -> showMods())));
-        root.addView(menuRow(
                 menuTile("▤", "Arquivos do jogo",
-                        "ROM utilizada e pasta raiz",
-                        v -> showFiles()),
-                menuTile("ⓘ", "Sobre",
-                        "Versão e informações",
-                        v -> showAbout())));
+                        "ROM, pasta raiz e Texturas/Mods",
+                        v -> showFiles())));
+        Button aboutTile = menuTile("ⓘ", "Sobre",
+                "Versão e informações", v -> showAbout());
+        LinearLayout.LayoutParams aboutParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        aboutParams.setMargins(0, 0, 0, dp(10));
+        root.addView(aboutTile, aboutParams);
 
-        root.addView(spacer(16));
         TextView version = text("Ocarina Mobile " + APP_VERSION,
                 12, COLOR_MUTED, false);
         version.setGravity(Gravity.CENTER);
         root.addView(version);
 
-        setScreenContent(scroll(root));
+        setScreenContent(centeredContent(root));
+        if (running) {
+            scheduleHomeProgressPoll();
+        }
+    }
+
+    private View flexSpacer() {
+        View view = new View(this);
+        view.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return view;
+    }
+
+    /** Atualiza a barrinha; quando o estado muda, redesenha a tela inicial. */
+    private void scheduleHomeProgressPoll() {
+        homeHandler.postDelayed(() -> {
+            if (!"home".equals(currentScreen) || !activityResumed) {
+                return;
+            }
+            if (!OcarinaPrepareService.running) {
+                showHome();
+                return;
+            }
+            if (homeProgressBar != null) {
+                homeProgressBar.setProgress(OcarinaPrepareService.percent);
+            }
+            if (homeProgressLabel != null) {
+                homeProgressLabel.setText(OcarinaPrepareService.stageText
+                        + "  (" + OcarinaPrepareService.percent + "%)");
+            }
+            scheduleHomeProgressPoll();
+        }, 500);
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{"android.permission.POST_NOTIFICATIONS"}, 4203);
+        }
+    }
+
+    private void startPrepareService() {
+        requestNotificationPermissionIfNeeded();
+        OcarinaPrepareService.clearSavedState(this);
+        OcarinaPrepareService.startPrepare(this);
+    }
+
+    private void startExtractService(File rom) {
+        requestNotificationPermissionIfNeeded();
+        OcarinaPrepareService.clearSavedState(this);
+        OcarinaPrepareService.startExtract(this, rom);
     }
 
     private void startGame() {
@@ -477,27 +677,6 @@ public class LauncherActivity extends Activity {
         startActivity(intent);
     }
 
-    /** Estado do jogo simplificado: só pronto/não pronto, com motivo curto. */
-    private LinearLayout simpleStatusCard(boolean ready) {
-        LinearLayout card = card();
-        String message;
-        int color;
-        if (ready) {
-            message = "●  Pronto para iniciar";
-            color = COLOR_OK;
-        } else if (!OcarinaData.hasStoragePermission()) {
-            message = "○  Permissão de armazenamento pendente";
-            color = COLOR_MISSING;
-        } else {
-            message = "○  Selecione uma ROM para começar";
-            color = COLOR_MISSING;
-        }
-        TextView status = text(message, 16, color, true);
-        status.setGravity(Gravity.CENTER);
-        card.addView(status);
-        return card;
-    }
-
     // --------------------------------------------------------------- Arquivos
 
     private void showFiles() {
@@ -507,13 +686,17 @@ public class LauncherActivity extends Activity {
                 "Você fornece seus próprios arquivos. Nenhuma ROM é incluída no aplicativo."));
         root.addView(spacer(12));
 
-        // Só a ROM utilizada (a importação vive no botão principal da tela
-        // inicial). Sem permissão de armazenamento não dá para detectar a
-        // ROM: nesse caso, e só nesse caso, mostra o aviso e o botão.
-        LinearLayout card = card();
-        card.addView(text("ROM utilizada", 16, COLOR_GOLD, true));
-        card.addView(spacer(6));
+        // Abrir a pasta do jogo acima de tudo.
+        Button openFolder = primaryButton("Abrir pasta do jogo");
+        openFolder.setOnClickListener(v -> openDataFolder());
+        root.addView(openFolder);
+        root.addView(spacer(6));
+        root.addView(text("Pasta raiz: " + OcarinaData.dataRoot(this).getAbsolutePath(),
+                13, COLOR_MUTED, false));
+        root.addView(spacer(14));
+
         if (!OcarinaData.hasStoragePermission()) {
+            LinearLayout card = card();
             card.addView(text("Permissão de armazenamento pendente: sem ela não é "
                     + "possível detectar a ROM na pasta raiz.", 14, COLOR_MISSING, false));
             root.addView(card);
@@ -521,42 +704,133 @@ public class LauncherActivity extends Activity {
             Button permission = primaryButton("Permitir acesso ao armazenamento");
             permission.setOnClickListener(v -> requestStoragePermission());
             root.addView(permission);
-        } else {
-            File rom = OcarinaData.findRomFile(this);
-            if (rom != null) {
-                card.addView(text(rom.getName(), 15, COLOR_TEXT, true));
-                card.addView(text(OcarinaData.formatSize(rom.length())
-                        + "  •  na pasta raiz", 13, COLOR_MUTED, false));
-            } else if (OcarinaData.hasExtractedGameData(this)) {
-                card.addView(text("Dados do jogo já extraídos", 15, COLOR_TEXT, true));
-                card.addView(text("Nenhuma ROM na pasta raiz; o jogo já tem os "
-                        + "dados extraídos.", 13, COLOR_MUTED, false));
-            } else {
-                card.addView(text("Nenhuma ROM encontrada", 15, COLOR_TEXT, true));
-                card.addView(text("Use o botão SELECIONAR ROM na tela inicial "
-                        + "para importar a sua.", 13, COLOR_MUTED, false));
-            }
-            root.addView(card);
+            root.addView(spacer(14));
+            root.addView(backButton());
+            setScreenContent(scroll(root));
+            return;
         }
+
+        // ROM como item principal. Várias ROMs podem ficar na pasta; a
+        // escolhida é a que o jogo abre/extrai.
+        LinearLayout romCard = card();
+        romCard.addView(text("ROM", 16, COLOR_GOLD, true));
+        romCard.addView(spacer(6));
+        File activeRom = OcarinaData.findRomFile(this);
+        List<File> roms = OcarinaData.listRomFiles(this);
+        if (activeRom != null) {
+            romCard.addView(text(activeRom.getName(), 15, COLOR_TEXT, true));
+            romCard.addView(text(OcarinaData.formatSize(activeRom.length())
+                    + "  •  ROM escolhida, na pasta raiz", 13, COLOR_MUTED, false));
+        } else if (OcarinaData.hasExtractedGameData(this)) {
+            romCard.addView(text("Dados do jogo já extraídos", 15, COLOR_TEXT, true));
+            romCard.addView(text("Nenhuma ROM na pasta raiz; o jogo já tem os "
+                    + "dados extraídos.", 13, COLOR_MUTED, false));
+        } else {
+            romCard.addView(text("Nenhuma ROM encontrada", 15, COLOR_TEXT, true));
+            romCard.addView(text("Selecione a sua ROM (.z64, .n64 ou .v64) "
+                    + "para começar.", 13, COLOR_MUTED, false));
+        }
+        romCard.addView(spacer(10));
+        Button selectRom = smallButton(activeRom == null
+                ? "Selecionar ROM" : "Selecionar outra ROM");
+        selectRom.setOnClickListener(v -> openPicker(REQUEST_IMPORT_ROM));
+        romCard.addView(selectRom);
+        if (activeRom != null) {
+            Button deleteRom = smallButton("Excluir ROM escolhida");
+            deleteRom.setOnClickListener(v -> confirmDeleteRom(activeRom));
+            romCard.addView(deleteRom);
+        }
+        if (roms.size() > 1) {
+            romCard.addView(spacer(8));
+            romCard.addView(text("ROMs na pasta — toque para escolher qual abrir:",
+                    13, COLOR_MUTED, false));
+            for (File rom : roms) {
+                boolean isActive = activeRom != null
+                        && rom.getName().equals(activeRom.getName());
+                Button romButton = smallButton((isActive ? "✓ " : "")
+                        + rom.getName() + "  (" + OcarinaData.formatSize(rom.length()) + ")");
+                romButton.setOnClickListener(v -> {
+                    OcarinaData.setActiveRom(this, rom);
+                    toast("ROM escolhida: " + rom.getName());
+                    showFiles();
+                });
+                romCard.addView(romButton);
+            }
+        }
+        root.addView(romCard);
         root.addView(spacer(14));
 
-        Button openFolder = primaryButton("Abrir pasta raiz");
-        openFolder.setOnClickListener(v -> openDataFolder());
-        root.addView(openFolder);
+        // Texturas/Mods: chave única. Ligada, tudo que está na pasta mods
+        // entra no jogo automaticamente; sem seleção item a item.
+        boolean modsEnabled = OcarinaData.areModsEnabled(this);
+        root.addView(switchRow("Texturas/Mods",
+                "Ligado, tudo que está na pasta mods entra no jogo "
+                        + "automaticamente. Vale na próxima abertura.",
+                modsEnabled,
+                checked -> {
+                    OcarinaData.setAllModsEnabled(this, checked);
+                    toast(checked
+                            ? "Texturas/Mods ligados. Vale na próxima abertura."
+                            : "Texturas/Mods desligados. Vale na próxima abertura.");
+                }));
         root.addView(spacer(10));
-        root.addView(text("Pasta raiz: " + OcarinaData.dataRoot(this).getAbsolutePath(),
-                13, COLOR_MUTED, false));
+        Button importMod = smallButton("Importar pacote (.o2r) para a pasta mods");
+        importMod.setOnClickListener(v -> openPicker(REQUEST_IMPORT_MOD));
+        root.addView(importMod);
+        root.addView(spacer(10));
+        List<File> mods = OcarinaData.listModFiles(this);
+        LinearLayout modsCard = card();
+        if (mods.isEmpty()) {
+            modsCard.addView(text("Nenhum pacote na pasta mods", 15, COLOR_TEXT, true));
+            modsCard.addView(text("Coloque texture packs ou mods .o2r em "
+                    + OcarinaData.modsDir(this).getAbsolutePath()
+                    + " e eles entram sozinhos com a chave ligada.",
+                    13, COLOR_MUTED, false));
+        } else {
+            modsCard.addView(text(mods.size() + (mods.size() == 1
+                    ? " pacote na pasta mods" : " pacotes na pasta mods"),
+                    15, COLOR_TEXT, true));
+            for (File mod : mods) {
+                modsCard.addView(text("•  " + OcarinaData.modName(mod)
+                        + "  (" + OcarinaData.formatSize(mod.length()) + ")",
+                        13, COLOR_MUTED, false));
+            }
+        }
+        root.addView(modsCard);
         root.addView(spacer(14));
         root.addView(backButton());
         setScreenContent(scroll(root));
     }
 
+    /** Excluir a ROM escolhida só com confirmação; dados extraídos ficam. */
+    private void confirmDeleteRom(File rom) {
+        new AlertDialog.Builder(this)
+                .setTitle("Excluir ROM?")
+                .setMessage("Apagar " + rom.getName() + " da pasta raiz? "
+                        + "Saves e dados já extraídos não são apagados.")
+                .setPositiveButton("Excluir", (dialog, which) -> {
+                    boolean deleted = rom.delete();
+                    if (deleted) {
+                        OcarinaData.setActiveRom(this, null);
+                        toast("ROM excluída.");
+                    } else {
+                        toast("Não consegui excluir. Confira a permissão "
+                                + "de armazenamento.");
+                    }
+                    showFiles();
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
     /**
-     * Abre a pasta raiz no gerenciador de arquivos do sistema, via URI de
-     * documento do provedor de armazenamento externo
-     * ("primary:OcarinaMobile" no armazenamento interno;
-     * "<uuid>:OcarinaMobile" no cartão SD). Se nenhum app atender, mostra o
-     * caminho completo em um toast.
+     * Abre a pasta raiz no gerenciador de arquivos. Cadeia de fallbacks
+     * seguros — nenhum caminho pode fechar o app (bug corrigido: antes só
+     * ActivityNotFoundException era tratada e outras falhas derrubavam o
+     * launcher):
+     * 1. ACTION_OPEN_DOCUMENT_TREE com URI inicial da pasta;
+     * 2. ACTION_VIEW no documento da pasta;
+     * 3. toast com o caminho completo.
      */
     private void openDataFolder() {
         File root = OcarinaData.dataRoot(this);
@@ -574,17 +848,29 @@ public class LauncherActivity extends Activity {
             }
         }
         if (documentId != null) {
-            Uri uri = DocumentsContract.buildDocumentUri(
-                    "com.android.externalstorage.documents", documentId);
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(uri, "vnd.android.document/directory");
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             try {
+                Uri treeUri = DocumentsContract.buildTreeDocumentUri(
+                        "com.android.externalstorage.documents", documentId);
+                Intent treeIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                treeIntent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, treeUri);
+                treeIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                startActivity(treeIntent);
+                return;
+            } catch (Exception e) {
+                Log.w(TAG, "Abrir pasta (tree) falhou; tentando documento", e);
+            }
+            try {
+                Uri uri = DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents", documentId);
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(uri, "vnd.android.document/directory");
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 startActivity(intent);
                 return;
-            } catch (ActivityNotFoundException ignored) {
-                // Cai para o toast com o caminho, abaixo.
+            } catch (Exception e) {
+                Log.w(TAG, "Abrir pasta (documento) falhou", e);
             }
         }
         toast("Pasta raiz: " + path);
@@ -605,13 +891,6 @@ public class LauncherActivity extends Activity {
         startActivityForResult(intent, requestCode);
     }
 
-    private void openVideoPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.setType("video/*");
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        startActivityForResult(intent, REQUEST_SELECT_VIDEO);
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -626,27 +905,28 @@ public class LauncherActivity extends Activity {
                 toast("Arquivo não reconhecido. Selecione um .z64, .n64 ou .v64.");
                 return;
             }
-            File destination = new File(OcarinaData.dataRoot(this), "OOT.z64");
-            copyInBackground(uri, destination, "Arquivo do jogo importado. Abra o jogo para concluir a extração.");
+            File destination = new File(OcarinaData.dataRoot(this), name);
+            copyInBackground(uri, destination, "ROM importada: " + name,
+                    () -> {
+                        OcarinaData.setActiveRom(this, destination);
+                        // Selecionou a ROM: extração começa sozinha, com
+                        // barrinha na tela inicial, em segundo plano.
+                        if (!OcarinaData.hasExtractedGameData(this)) {
+                            startExtractService(destination);
+                        }
+                        showHome();
+                    });
         } else if (requestCode == REQUEST_IMPORT_MOD) {
             if (!name.toLowerCase().endsWith(".o2r")) {
                 toast("Pacote não reconhecido. Selecione um arquivo .o2r.");
                 return;
             }
             File destination = new File(OcarinaData.modsDir(this), name);
-            copyInBackground(uri, destination, "Pacote importado para a pasta mods.");
-        } else if (requestCode == REQUEST_SELECT_VIDEO) {
-            // Copia (substituindo) para fundo.mp4 na pasta raiz e liga o
-            // vídeo de fundo; ao voltar, o fundo já é o novo vídeo. Se o
-            // arquivo não for reproduzível, o fundo desenhado volta sozinho.
-            File destination = OcarinaData.backgroundVideoFile(this);
-            copyInBackground(uri, destination,
-                    "Vídeo de fundo atualizado.",
+            copyInBackground(uri, destination, "Pacote importado para a pasta mods.",
                     () -> {
-                        OcarinaData.prefs(this).edit()
-                                .putBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_ENABLED, true)
-                                .apply();
-                        refreshBackgroundVideo();
+                        if (OcarinaData.areModsEnabled(this)) {
+                            OcarinaData.setAllModsEnabled(this, true);
+                        }
                     });
         }
     }
@@ -673,58 +953,6 @@ public class LauncherActivity extends Activity {
         }).start();
     }
 
-    // ------------------------------------------------------------------- Mods
-
-    private void showMods() {
-        currentScreen = "mods";
-        LinearLayout root = screenRoot();
-        root.addView(header("Texturas e Mods",
-                "Pacotes .o2r ficam na pasta mods. "
-                        + "Ativar ou desativar vale na próxima abertura do jogo."));
-        root.addView(spacer(12));
-
-        boolean altAssets = OcarinaData.getCVarInt(this, "gSettings.AltAssets", 1) != 0;
-        root.addView(switchRow("Recursos alternativos (texturas/mods)",
-                "CVar gSettings.AltAssets do motor", altAssets,
-                checked -> {
-                    OcarinaData.setCVarInt(this, "gSettings.AltAssets", checked ? 1 : 0);
-                    toast("Vale na próxima abertura do jogo.");
-                }));
-        root.addView(spacer(12));
-
-        Button importMod = primaryButton("Importar pacote (.o2r)");
-        importMod.setOnClickListener(v -> openPicker(REQUEST_IMPORT_MOD));
-        root.addView(importMod);
-        root.addView(spacer(14));
-
-        List<File> mods = OcarinaData.listModFiles(this);
-        if (mods.isEmpty()) {
-            LinearLayout card = card();
-            card.addView(text("Nenhum pacote encontrado", 15, COLOR_TEXT, true));
-            card.addView(text("Importe um texture pack ou mod em formato .o2r. "
-                    + "Ele será copiado para " + OcarinaData.modsDir(this).getAbsolutePath() + ".",
-                    13, COLOR_MUTED, false));
-            root.addView(card);
-        } else {
-            for (File mod : mods) {
-                boolean enabled = OcarinaData.isModEnabled(this, mod);
-                root.addView(switchRow(OcarinaData.modName(mod),
-                        OcarinaData.formatSize(mod.length()) + "  •  " + mod.getName(),
-                        enabled,
-                        checked -> {
-                            OcarinaData.setModEnabled(this, mod, checked);
-                            toast((checked ? "Ativado: " : "Desativado: ")
-                                    + OcarinaData.modName(mod)
-                                    + ". Vale na próxima abertura do jogo.");
-                        }));
-                root.addView(spacer(8));
-            }
-        }
-        root.addView(spacer(10));
-        root.addView(backButton());
-        setScreenContent(scroll(root));
-    }
-
     // ----------------------------------------------------------- Configurações
 
     private void showSettings() {
@@ -734,31 +962,6 @@ public class LauncherActivity extends Activity {
                 "Opções reais do motor. Valem na próxima abertura do jogo."));
         root.addView(spacer(12));
 
-        // ------------------------------------------------------ Aparência
-        boolean videoEnabled = OcarinaData.prefs(this)
-                .getBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_ENABLED, true);
-        root.addView(switchRow("Vídeo de fundo",
-                "Vídeo em loop atrás do vidro do launcher", videoEnabled,
-                checked -> {
-                    OcarinaData.prefs(this).edit()
-                            .putBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_ENABLED, checked)
-                            .apply();
-                    refreshBackgroundVideo();
-                }));
-        root.addView(spacer(10));
-        LinearLayout videoCard = card();
-        videoCard.addView(text("Selecione um vídeo e ele é copiado para "
-                + "OcarinaMobile/fundo.mp4, tocando em loop e sem som atrás "
-                + "da interface. Você também pode colocar um arquivo chamado "
-                + "fundo.mp4 direto na pasta raiz. Sem vídeo, vale o fundo "
-                + "desenhado.", 13, COLOR_MUTED, false));
-        videoCard.addView(spacer(10));
-        Button selectVideo = smallButton("Selecionar vídeo de fundo");
-        selectVideo.setOnClickListener(v -> openVideoPicker());
-        videoCard.addView(selectVideo);
-        root.addView(videoCard);
-        root.addView(spacer(10));
-
         // ------------------------------------------------------ Gráficos
         LinearLayout gfxCard = card();
         gfxCard.addView(text("Gráficos", 16, COLOR_GOLD, true));
@@ -766,9 +969,11 @@ public class LauncherActivity extends Activity {
         gfxCard.addView(text("API gráfica: "
                 + (backend == OcarinaData.BACKEND_VULKAN_BETA ? "Vulkan (MUITO EXPERIMENTAL)" : "OpenGL ES"),
                 14, COLOR_TEXT, true));
-        gfxCard.addView(text("OpenGL ES é o padrão estável. Vulkan é MUITO EXPERIMENTAL: "
-                + "enquanto o backend não estiver pronto, o jogo volta sozinho para "
-                + "OpenGL ES e registra o motivo no log — nunca tela preta silenciosa.",
+        gfxCard.addView(text("OpenGL ES é o padrão estável. Vulkan é MUITO EXPERIMENTAL "
+                + "e pode ter falhas visuais ou de desempenho. Se o aparelho/driver não "
+                + "suportar ou a inicialização falhar, o jogo volta sozinho para OpenGL ES, "
+                + "a opção muda aqui no launcher e o motivo fica no log — nunca tela preta "
+                + "silenciosa. Vale na próxima abertura do jogo.",
                 12, COLOR_MUTED, false));
         LinearLayout apiRow = new LinearLayout(this);
         apiRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -786,7 +991,8 @@ public class LauncherActivity extends Activity {
         vulkanButton.setOnClickListener(v -> {
             OcarinaData.setGraphicsBackend(this, OcarinaData.BACKEND_VULKAN_BETA);
             toast("API gráfica: Vulkan (MUITO EXPERIMENTAL). "
-                    + "Se não estiver pronta, volta para OpenGL ES. Vale na próxima abertura.");
+                    + "Se não funcionar neste aparelho, volta sozinho para OpenGL ES. "
+                    + "Vale na próxima abertura.");
             showSettings();
         });
         apiRow.addView(vulkanButton, new LinearLayout.LayoutParams(
@@ -838,14 +1044,29 @@ public class LauncherActivity extends Activity {
         gfxCard.addView(spacer(8));
 
         float internalRes = OcarinaData.getCVarFloat(this, "gSettings.InternalResolution", 1.0f);
-        gfxCard.addView(text("Resolução interna: " + Math.round(internalRes * 100) + "% da tela",
+        // Título mostra a resolução real equivalente à porcentagem (a tela
+        // do aparelho é a base: 100% = resolução da tela). Nos botões fica
+        // só a porcentagem.
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        int screenW = Math.max(metrics.widthPixels, metrics.heightPixels);
+        int screenH = Math.min(metrics.widthPixels, metrics.heightPixels);
+        gfxCard.addView(text("Resolução interna: " + Math.round(internalRes * 100)
+                        + "% da tela (" + Math.round(screenW * internalRes) + "×"
+                        + Math.round(screenH * internalRes) + ")",
                 14, COLOR_TEXT, true));
-        gfxCard.addView(text("Menor = mais FPS e menos bateria. 100% é o padrão; "
-                + "50–75% ajuda muito em aparelhos fracos.", 12, COLOR_MUTED, false));
-        LinearLayout resRow = new LinearLayout(this);
-        resRow.setOrientation(LinearLayout.HORIZONTAL);
-        float[] resolutions = {0.5f, 0.75f, 1.0f, 1.5f};
-        for (float res : resolutions) {
+        gfxCard.addView(text("A tela deste aparelho é " + screenW + "×" + screenH
+                + " (100%). Menor = mais FPS e menos bateria; 50–75% ajuda "
+                + "muito em aparelhos fracos. 150–200% é supersampling: imagem "
+                + "mais nítida, bem mais pesado.", 12, COLOR_MUTED, false));
+        float[] resolutions = {0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
+        LinearLayout resRow = null;
+        for (int i = 0; i < resolutions.length; i++) {
+            if (i % 3 == 0) {
+                resRow = new LinearLayout(this);
+                resRow.setOrientation(LinearLayout.HORIZONTAL);
+                gfxCard.addView(resRow);
+            }
+            final float res = resolutions[i];
             Button button = smallButton(Math.round(res * 100) + "%"
                     + (Math.abs(internalRes - res) < 0.01f ? " ✓" : ""));
             button.setOnClickListener(v -> {
@@ -857,37 +1078,70 @@ public class LauncherActivity extends Activity {
             resRow.addView(button, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
-        gfxCard.addView(resRow);
         gfxCard.addView(spacer(8));
 
+        // Anti-aliasing mutuamente exclusivo: Off / FXAA (barato, pós-
+        // filtro) / MSAA 2x / MSAA 4x. FXAA usa gSettings.PostFilter=1 e
+        // desliga o MSAA; MSAA desliga o pós-filtro.
         int msaa = OcarinaData.getCVarInt(this, "gSettings.MSAAValue", 1);
-        gfxCard.addView(text("Anti-aliasing (MSAA): " + (msaa <= 1 ? "desligado" : msaa + "x"),
-                14, COLOR_TEXT, true));
-        gfxCard.addView(text("Suaviza bordas, mas custa GPU. Desligado é o mais rápido.",
+        int postFilter = OcarinaData.getCVarInt(this, "gSettings.PostFilter", 0);
+        String aaLabel = postFilter == 1 ? "FXAA"
+                : msaa <= 1 ? "desligado" : "MSAA " + msaa + "x";
+        gfxCard.addView(text("Anti-aliasing: " + aaLabel, 14, COLOR_TEXT, true));
+        gfxCard.addView(text("Suaviza bordas serrilhadas. FXAA é o mais "
+                + "barato (bom para aparelho fraco); MSAA 4x é o mais bonito "
+                + "e o mais pesado. Desligado é o mais rápido.",
                 12, COLOR_MUTED, false));
-        LinearLayout msaaRow = new LinearLayout(this);
-        msaaRow.setOrientation(LinearLayout.HORIZONTAL);
-        int[] msaaModes = {1, 2, 4};
-        for (int mode : msaaModes) {
-            Button button = smallButton((mode == 1 ? "Off" : mode + "x")
-                    + (msaa == mode ? " ✓" : ""));
+        String[] aaLabels = {"Off", "FXAA", "MSAA 2x", "MSAA 4x"};
+        int aaSelected = postFilter == 1 ? 1 : msaa == 2 ? 2 : msaa >= 4 ? 3 : 0;
+        LinearLayout aaRow = new LinearLayout(this);
+        aaRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < aaLabels.length; i++) {
+            final int mode = i;
+            Button button = smallButton(aaLabels[i]
+                    + (aaSelected == i ? " ✓" : ""));
             button.setOnClickListener(v -> {
-                OcarinaData.setCVarInt(this, "gSettings.MSAAValue", mode);
-                toast("MSAA: " + (mode == 1 ? "desligado" : mode + "x")
+                if (mode == 1) {
+                    OcarinaData.setCVarInt(this, "gSettings.PostFilter", 1);
+                    OcarinaData.setCVarInt(this, "gSettings.MSAAValue", 1);
+                } else {
+                    if (postFilter == 1) {
+                        OcarinaData.setCVarInt(this, "gSettings.PostFilter", 0);
+                    }
+                    OcarinaData.setCVarInt(this, "gSettings.MSAAValue",
+                            mode == 0 ? 1 : mode == 2 ? 2 : 4);
+                }
+                toast("Anti-aliasing: " + aaLabels[mode]
                         + ". Vale na próxima abertura.");
                 showSettings();
             });
-            msaaRow.addView(button, new LinearLayout.LayoutParams(
+            aaRow.addView(button, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
-        gfxCard.addView(msaaRow);
+        gfxCard.addView(aaRow);
+        boolean sharpUpscale = postFilter == 2;
+        gfxCard.addView(switchInline("Upscale nítido (experimental)",
+                "Renderize em 50–75% e amplie com filtro de nitidez: mais "
+                        + "FPS com imagem mais definida. Não é DLSS/FSR e "
+                        + "desliga FXAA/MSAA.",
+                sharpUpscale,
+                checked -> {
+                    OcarinaData.setCVarInt(this, "gSettings.PostFilter",
+                            checked ? 2 : 0);
+                    if (checked) {
+                        OcarinaData.setCVarInt(this, "gSettings.MSAAValue", 1);
+                    }
+                    toast("Upscale nítido: " + (checked ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
         gfxCard.addView(spacer(8));
 
         // Proporção da tela: usa o mecanismo real do motor
         // (gSettings.AdvancedResolution.*). Automática = desligado, o jogo
         // preenche a tela na proporção dela, sem distorcer (padrão atual).
         // 16:9 e 4:3 renderizam nessa proporção com barras pretas
-        // centralizadas. Tela cheia renderiza em 16:9 e estica pra
+        // centralizadas. Esticar renderiza em 16:9 e estica pra
         // preencher a tela toda (IgnoreAspectCorrection), distorcendo se a
         // tela for mais larga que 16:9.
         String advRes = "gSettings.AdvancedResolution.";
@@ -900,18 +1154,21 @@ public class LauncherActivity extends Activity {
         if (!advEnabled) {
             aspectMode = 0; // Automática
         } else if (stretch) {
-            aspectMode = 1; // Tela cheia (esticar)
+            aspectMode = 3; // Esticar
         } else if (aspectY > 0 && Math.abs(aspectX / aspectY - 4.0f / 3.0f) < 0.01f) {
-            aspectMode = 3; // 4:3
+            aspectMode = 1; // 4:3
         } else {
             aspectMode = 2; // 16:9 (e qualquer proporção personalizada)
         }
-        String[] aspectLabels = {"Automática", "Tela cheia", "16:9", "4:3"};
+        // Ordem pedida: 4:3, 16:9, Esticar (por último). Automática fica
+        // antes do 4:3 até César decidir se ela sai.
+        String[] aspectLabels = {"Automática", "4:3", "16:9", "Esticar"};
         gfxCard.addView(text("Proporção da tela: " + aspectLabels[aspectMode],
                 14, COLOR_TEXT, true));
         gfxCard.addView(text("Automática preenche a tela na proporção dela, sem "
-                + "distorcer. Tela cheia estica a imagem pra preencher tudo. "
-                + "16:9 e 4:3 mantêm a proporção com barras pretas.",
+                + "distorcer. 4:3 é o formato original e 16:9 mantém a "
+                + "proporção com barras pretas. Esticar preenche a tela toda, "
+                + "distorcendo se a tela for mais larga que 16:9.",
                 12, COLOR_MUTED, false));
         LinearLayout aspectRow = new LinearLayout(this);
         aspectRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -927,11 +1184,11 @@ public class LauncherActivity extends Activity {
                 } else {
                     OcarinaData.setCVarInt(this, advRes + "Enabled", 1);
                     OcarinaData.setCVarFloat(this, advRes + "AspectRatioX",
-                            mode == 3 ? 4.0f : 16.0f);
+                            mode == 1 ? 4.0f : 16.0f);
                     OcarinaData.setCVarFloat(this, advRes + "AspectRatioY",
-                            mode == 3 ? 3.0f : 9.0f);
+                            mode == 1 ? 3.0f : 9.0f);
                     OcarinaData.setCVarInt(this,
-                            advRes + "IgnoreAspectCorrection", mode == 1 ? 1 : 0);
+                            advRes + "IgnoreAspectCorrection", mode == 3 ? 1 : 0);
                     OcarinaData.setCVarInt(this, advRes + "PixelPerfectMode", 0);
                     OcarinaData.setCVarInt(this,
                             advRes + "VerticalResolutionToggle", 0);
@@ -965,9 +1222,10 @@ public class LauncherActivity extends Activity {
         gfxCard.addView(text("Distância de renderização: "
                         + (drawDistance == 1 ? "Original" : drawDistance + "x"),
                 14, COLOR_TEXT, true));
-        gfxCard.addView(text("Quanto mais longe as árvores e objetos aparecem. "
-                + "Maior distância custa FPS em áreas abertas; 2x é o "
-                + "equilíbrio recomendado.", 12, COLOR_MUTED, false));
+        gfxCard.addView(text("Quanto mais longe árvores, objetos e "
+                + "personagens aparecem. Maior distância custa FPS em áreas "
+                + "abertas, principalmente com resolução interna alta e "
+                + "MSAA; 2x é o equilíbrio recomendado.", 12, COLOR_MUTED, false));
         int[] drawModes = {1, 2, 3, 5};
         String[] drawLabels = {"Original", "2x", "3x", "5x (pesado)"};
         LinearLayout drawRow = new LinearLayout(this);
@@ -979,11 +1237,13 @@ public class LauncherActivity extends Activity {
             button.setOnClickListener(v -> {
                 OcarinaData.setCVarInt(this,
                         "gEnhancements.DisableDrawDistance", mode);
-                if (mode <= 1) {
-                    // Mesmo comportamento do menu interno do motor.
-                    OcarinaData.setCVarInt(this,
-                            "gEnhancements.DisableKokiriDrawDistance", 0);
-                }
+                // Os Kokiri tem um fade proprio que o multiplicador nao
+                // escala (o corpo sumia e so a fadinha aparecia): com a
+                // distancia aumentada, o fade desliga junto para os
+                // personagens aparecerem de longe.
+                OcarinaData.setCVarInt(this,
+                        "gEnhancements.DisableKokiriDrawDistance",
+                        mode > 1 ? 1 : 0);
                 toast("Distância de renderização: "
                         + (mode == 1 ? "Original" : mode + "x")
                         + ". Vale na próxima abertura.");
@@ -993,6 +1253,33 @@ public class LauncherActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         gfxCard.addView(drawRow);
+        gfxCard.addView(spacer(8));
+
+        // Vídeo de fundo do launcher (sem seletor de vídeo: vale o vídeo
+        // embutido, ou um fundo.mp4 colocado manualmente na pasta raiz).
+        boolean videoEnabled = OcarinaData.prefs(this)
+                .getBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_ENABLED, true);
+        gfxCard.addView(switchInline("Vídeo de fundo",
+                "Vídeo atrás do vidro do launcher, sem som", videoEnabled,
+                checked -> {
+                    OcarinaData.prefs(this).edit()
+                            .putBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_ENABLED, checked)
+                            .apply();
+                    refreshBackgroundVideo();
+                }));
+        boolean videoLoop = OcarinaData.prefs(this)
+                .getBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_LOOP, true);
+        gfxCard.addView(switchInline("Vídeo de fundo em loop",
+                "Desligado, o vídeo toca uma vez e fica o fundo desenhado",
+                videoLoop,
+                checked -> {
+                    OcarinaData.prefs(this).edit()
+                            .putBoolean(OcarinaData.PREF_BACKGROUND_VIDEO_LOOP, checked)
+                            .apply();
+                    // Recarrega para o novo modo valer já nesta tela.
+                    stopBackgroundVideo();
+                    refreshBackgroundVideo();
+                }));
         root.addView(gfxCard);
         root.addView(spacer(10));
 
@@ -1005,7 +1292,8 @@ public class LauncherActivity extends Activity {
         boolean perfPanel = OcarinaData.prefs(this)
                 .getBoolean(OcarinaData.PREF_PERF_PANEL, false);
         root.addView(switchRow("Painel de desempenho",
-                "FPS real, tempo de frame, RAM e CPU no canto da tela do "
+                "FPS real, tempo de frame, velocidade do jogo (100% = "
+                        + "normal), RAM e CPU no canto da tela do "
                         + "jogo. GPU em % não existe de forma confiável no "
                         + "Android sem root, então o painel mostra a API "
                         + "gráfica e a resolução em vez de inventar número.",
@@ -1013,6 +1301,157 @@ public class LauncherActivity extends Activity {
                 checked -> OcarinaData.prefs(this).edit()
                         .putBoolean(OcarinaData.PREF_PERF_PANEL, checked)
                         .apply()));
+        root.addView(spacer(10));
+
+        // ------------------------------------------------------ Jogabilidade
+        // Só opções reais do motor (CVars gEnhancements/gCheats verificadas
+        // no código); valem na próxima abertura do jogo.
+        LinearLayout gameplayCard = card();
+        gameplayCard.addView(text("Jogabilidade", 16, COLOR_GOLD, true));
+        gameplayCard.addView(text("Conforto e qualidade de vida do motor. "
+                + "Tudo desligado por padrão; vale na próxima abertura.",
+                12, COLOR_MUTED, false));
+        gameplayCard.addView(spacer(8));
+
+        String[] skipCutsceneCvars = {
+                "gEnhancements.TimeSavers.SkipCutscene.Intro",
+                "gEnhancements.TimeSavers.SkipCutscene.Entrances",
+                "gEnhancements.TimeSavers.SkipCutscene.Story",
+                "gEnhancements.TimeSavers.SkipCutscene.LearnSong",
+                "gEnhancements.TimeSavers.SkipCutscene.BossIntro",
+                "gEnhancements.TimeSavers.SkipCutscene.QuickBossDeaths",
+                "gEnhancements.TimeSavers.SkipCutscene.OnePoint",
+                "gEnhancements.TimeSavers.SkipOwlInteractions",
+                "gEnhancements.TimeSavers.SkipMiscInteractions",
+                "gEnhancements.TimeSavers.DisableTitleCard",
+        };
+        boolean skipCutscenes = OcarinaData.getCVarInt(this,
+                skipCutsceneCvars[0], 0) != 0;
+        gameplayCard.addView(switchInline("Pular cutscenes",
+                "Pula cenas de história, entradas, aprendizado de músicas e "
+                        + "apresentações de chefes", skipCutscenes,
+                checked -> {
+                    for (String cvar : skipCutsceneCvars) {
+                        OcarinaData.setCVarInt(this, cvar, checked ? 1 : 0);
+                    }
+                    toast("Pular cutscenes: " + (checked ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
+
+        addCvarSelector(gameplayCard, "Pular diálogos forçados",
+                "Conversas que o jogo força (Navi chamando, NPCs parando você)",
+                "gEnhancements.TimeSavers.SkipForcedDialog", 0,
+                new int[]{0, 1, 2, 3},
+                new String[]{"Nenhum", "Navi", "NPCs", "Todos"});
+
+        addCvarSwitch(gameplayCard, "Segurar a espada (B) pula o texto",
+                "Segurar o botão da espada acelera/pula os diálogos",
+                "gEnhancements.SkipText", 0);
+
+        addCvarSelector(gameplayCard, "Velocidade do texto",
+                "Quão rápido as letras dos diálogos aparecem",
+                "gEnhancements.TextSpeed", 1,
+                new int[]{1, 2, 3, 4, 5},
+                new String[]{"1x", "2x", "3x", "4x", "5x"});
+
+        addCvarSwitch(gameplayCard, "Vida dos inimigos ao mirar",
+                "Barra de vida do inimigo/chefe enquanto mira com Z",
+                "gEnhancements.EnemyHealthBar", 0);
+
+        boolean quickEquip = OcarinaData.getCVarInt(this,
+                "gEnhancements.AssignableTunicsAndBoots", 0) != 0;
+        gameplayCard.addView(switchInline("Equipamento rápido",
+                "Atribua túnica/bota/escudo aos itens C e troque sem abrir "
+                        + "o menu (a atribuição inicial é no inventário)",
+                quickEquip,
+                checked -> {
+                    OcarinaData.setCVarInt(this,
+                            "gEnhancements.AssignableTunicsAndBoots",
+                            checked ? 1 : 0);
+                    // D-pad virou itens C (controle físico e touch):
+                    // slots extras no D-pad não têm mais fonte.
+                    OcarinaData.setCVarInt(this,
+                            "gEnhancements.DpadEquips", 0);
+                    toast("Equipamento rápido: " + (checked ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
+
+        addCvarSelector(gameplayCard, "Correr mais rápido (Bunny Hood)",
+                "Com a máscara Bunny Hood vestida, o Link corre mais rápido",
+                "gEnhancements.MMBunnyHood", 0,
+                new int[]{0, 1, 2},
+                new String[]{"Original", "Mais rápido", "Rápido + pulo longo"});
+
+        boolean autosave = OcarinaData.getCVarInt(this,
+                "gEnhancements.Autosave", 0) != 0;
+        gameplayCard.addView(switchInline("Autosave a cada 1 minuto",
+                "Salva sozinho a cada 1 minuto no próprio arquivo que você "
+                        + "está jogando (fora de diálogos e cenas) e também ao "
+                        + "sair do jogo. Entrar no jogo continua normal: "
+                        + "intro e seleção de arquivo, sem carregar save direto",
+                autosave,
+                checked -> {
+                    OcarinaData.setCVarInt(this, "gEnhancements.Autosave",
+                            checked ? 1 : 0);
+                    // Sem aviso na tela a cada minuto.
+                    OcarinaData.setCVarInt(this,
+                            "gEnhancements.AutosaveNotification", 0);
+                    toast("Autosave a cada 1 minuto: "
+                            + (checked ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
+        addCvarSwitch(gameplayCard, "Voltar onde salvou",
+                "Ao carregar, volta à última entrada usada em vez do ponto "
+                        + "padrão (não vale em grutas e dungeons)",
+                "gEnhancements.RememberSaveLocation", 0);
+
+        boolean skipBoot = OcarinaData.getCVarInt(this,
+                "gSettings.BootSequence", 0) == 2;
+        gameplayCard.addView(switchInline("Pular abertura",
+                "Abre direto na seleção de arquivo, sem logos e tela de título",
+                skipBoot,
+                checked -> {
+                    OcarinaData.setCVarInt(this, "gSettings.BootSequence",
+                            checked ? 2 : 0);
+                    toast("Pular abertura: " + (checked ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
+
+        addCvarSwitch(gameplayCard, "Minimapa lembra ligado/desligado",
+                "O minimapa mantém o estado ao trocar de área",
+                "gEnhancements.RememberMapToggleState", 0);
+        addCvarSwitch(gameplayCard, "Entradas de dungeon no minimapa",
+                "Ícones de entrada sempre visíveis no minimapa da dungeon",
+                "gEnhancements.AlwaysShowDungeonMinimapIcon", 0);
+        addCvarSwitch(gameplayCard, "Interface mínima",
+                "Esconde a maior parte do HUD quando não é necessário",
+                "gEnhancements.MinimalUI", 0);
+        root.addView(gameplayCard);
+        root.addView(spacer(10));
+
+        // Hacks/cheats reais do motor, desligados por padrão.
+        LinearLayout cheatsCard = card();
+        cheatsCard.addView(text("Hacks", 16, COLOR_GOLD, true));
+        cheatsCard.addView(text("Trapaças do próprio motor. Desligadas por "
+                + "padrão; valem na próxima abertura.", 12, COLOR_MUTED, false));
+        cheatsCard.addView(spacer(8));
+        addCvarSwitch(cheatsCard, "Vida infinita", "",
+                "gCheats.InfiniteHealth", 0);
+        addCvarSwitch(cheatsCard, "Magia infinita", "",
+                "gCheats.InfiniteMagic", 0);
+        addCvarSwitch(cheatsCard, "Munição infinita",
+                "Bombas, flechas, sementes, gravetos, nozes e bombchus",
+                "gCheats.InfiniteAmmo", 0);
+        addCvarSwitch(cheatsCard, "Dinheiro infinito", "",
+                "gCheats.InfiniteMoney", 0);
+        addCvarSwitch(cheatsCard, "Pulo da lua (moon jump)",
+                "Segurar o botão do mapa (L) faz o Link subir voando",
+                "gCheats.MoonJumpOnL", 0);
+        root.addView(cheatsCard);
         root.addView(spacer(10));
 
         LinearLayout audioCard = card();
@@ -1051,9 +1490,10 @@ public class LauncherActivity extends Activity {
         SharedPreferences prefs = OcarinaData.prefs(this);
         LinearLayout visibilityCard = card();
         visibilityCard.addView(text("Controles touchscreen", 16, COLOR_GOLD, true));
-        visibilityCard.addView(text("Automático: os botões somem quando um "
-                + "gamepad físico é conectado e voltam ao desconectar. "
-                + "A engrenagem ⚙ continua na tela do jogo em qualquer modo.",
+        visibilityCard.addView(text("Automático: os botões e a engrenagem ⚙ "
+                + "somem quando um controle físico é conectado e voltam ao "
+                + "desconectar. Com o controle conectado, Start+Select abre "
+                + "as configurações no jogo.",
                 12, COLOR_MUTED, false));
         visibilityCard.addView(spacer(8));
         int visibility = OcarinaData.getControlsVisibilityMode(this);
@@ -1133,13 +1573,21 @@ public class LauncherActivity extends Activity {
         controlsCard.addView(spacer(8));
 
         addControlsSeekBar(controlsCard, "Área do analógico", "% da tela",
-                OcarinaData.PREF_STICK_AREA, 44, 30, 60);
+                OcarinaData.PREF_STICK_AREA, 34, 30, 60);
         addControlsSeekBar(controlsCard, "Sensibilidade da câmera", "%",
                 OcarinaData.PREF_CAMERA_SENSITIVITY, 100, 50, 200);
         addControlsSeekBar(controlsCard, "Transparência dos botões (opacidade)", "%",
-                OcarinaData.PREF_CONTROLS_OPACITY, 90, 40, 100);
+                OcarinaData.PREF_CONTROLS_OPACITY, 90, 10, 100);
         addControlsSeekBar(controlsCard, "Tamanho geral dos botões", "%",
                 OcarinaData.PREF_CONTROLS_SCALE, 100, 70, 130);
+        controlsCard.addView(spacer(4));
+
+        boolean invertY = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false);
+        controlsCard.addView(switchInline("Inverter câmera vertical (Y)",
+                "Arrastar para cima olha para baixo, e vice-versa", invertY,
+                checked -> prefs.edit()
+                        .putBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, checked)
+                        .apply()));
         controlsCard.addView(spacer(4));
 
         Button editLayout = smallButton("Editar layout dos controles");
@@ -1157,12 +1605,12 @@ public class LauncherActivity extends Activity {
         root.addView(controlsCard);
         root.addView(spacer(10));
 
-        boolean invertY = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false);
-        root.addView(switchRow("Inverter câmera vertical (Y)",
-                "Arrastar para cima olha para baixo, e vice-versa", invertY,
-                checked -> prefs.edit()
-                        .putBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, checked)
-                        .apply()));
+        // Controle físico: mesma tela compartilhada com o mini-painel
+        // do jogo (Start+Select), mesma persistência (CVars do motor).
+        LinearLayout gamepadCard = card();
+        OcarinaGamepadSettings.build(this, gamepadCard,
+                OcarinaGamepadSettings.NO_OP, false);
+        root.addView(gamepadCard);
         root.addView(spacer(10));
 
         LinearLayout logCard = card();
@@ -1191,6 +1639,50 @@ public class LauncherActivity extends Activity {
         root.addView(spacer(14));
         root.addView(backButton());
         setScreenContent(scroll(root));
+    }
+
+    /** Interruptor ligado a uma CVar inteira 0/1 do motor. */
+    private void addCvarSwitch(LinearLayout card, String title, String subtitle,
+                               String cvar, int defaultValue) {
+        boolean checked = OcarinaData.getCVarInt(this, cvar, defaultValue) != 0;
+        card.addView(switchInline(title, subtitle, checked,
+                value -> {
+                    OcarinaData.setCVarInt(this, cvar, value ? 1 : 0);
+                    toast(title + ": " + (value ? "ligado" : "desligado")
+                            + ". Vale na próxima abertura.");
+                    showSettings();
+                }));
+    }
+
+    /** Seletor de botões ligado a uma CVar inteira do motor. */
+    private void addCvarSelector(LinearLayout card, String title, String subtitle,
+                                 String cvar, int defaultValue,
+                                 int[] values, String[] labels) {
+        int current = OcarinaData.getCVarInt(this, cvar, defaultValue);
+        card.addView(text(title, 14, COLOR_TEXT, true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            card.addView(text(subtitle, 12, COLOR_MUTED, false));
+        }
+        LinearLayout row = null;
+        for (int i = 0; i < values.length; i++) {
+            if (i % 3 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                card.addView(row);
+            }
+            final int value = values[i];
+            final String label = labels[i];
+            Button button = smallButton(label
+                    + (current == value ? " ✓" : ""));
+            button.setOnClickListener(v -> {
+                OcarinaData.setCVarInt(this, cvar, value);
+                toast(title + ": " + label + ". Vale na próxima abertura.");
+                showSettings();
+            });
+            row.addView(button, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        card.addView(spacer(6));
     }
 
     /** SeekBar de uma pref inteira dos controles, com rótulo e faixa. */
@@ -1237,7 +1729,19 @@ public class LauncherActivity extends Activity {
         root.addView(spacer(12));
         LinearLayout card = card();
         card.addView(text("Ocarina Mobile " + APP_VERSION, 17, COLOR_GOLD, true));
-        card.addView(spacer(6));
+        card.addView(spacer(4));
+        card.addView(text("por César Davi", 15, COLOR_GOLD, true));
+        card.addView(spacer(2));
+        card.addView(text("Com apoio de Muse, GPT e Gemini.",
+                14, COLOR_MUTED, false));
+        card.addView(spacer(8));
+        card.addView(text("Este port é totalmente baseado no Ship of "
+                + "Harkinian (SoH). É graças ao trabalho deles que consegui "
+                + "modificar o jogo, deixar ele com cara de Android — a cara "
+                + "que a gente estava precisando — e melhorar o desempenho "
+                + "também, algo de que gostei bastante.",
+                14, COLOR_TEXT, false));
+        card.addView(spacer(8));
         card.addView(text("Aplicativo Android independente, com controles "
                 + "touchscreen e físicos, pacotes de texturas e modificações, "
                 + "e configurações próprias de desempenho e gráficos.",
@@ -1275,11 +1779,49 @@ public class LauncherActivity extends Activity {
         return root;
     }
 
+    /**
+     * Largura máxima do conteúdo: em celular usa a tela toda; em tablet a
+     * interface para de crescer num tamanho legível e o vídeo/fundo
+     * respira dos lados, sem distorcer nada.
+     */
+    private int contentMaxWidthPx() {
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        return Math.min(screenWidth, dp(920));
+    }
+
+    /** Fator de escala suave pela altura da tela (celular baixo x tablet). */
+    private float uiScale() {
+        float heightDp = getResources().getDisplayMetrics().heightPixels
+                / getResources().getDisplayMetrics().density;
+        float scale = heightDp / 420f;
+        return Math.max(0.82f, Math.min(1.18f, scale));
+    }
+
+    private int sdp(int value) {
+        return Math.round(dp(value) * uiScale());
+    }
+
+    /** Centraliza o conteúdo com largura máxima, ocupando a altura toda. */
+    private FrameLayout centeredContent(LinearLayout root) {
+        FrameLayout frame = new FrameLayout(this);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                contentMaxWidthPx(), ViewGroup.LayoutParams.MATCH_PARENT);
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        frame.addView(root, params);
+        return frame;
+    }
+
     private ScrollView scroll(LinearLayout root) {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         // Transparente: o fundo desenhado/vídeo aparece atrás do vidro.
-        scroll.addView(root, new ViewGroup.LayoutParams(
+        // Conteúdo com largura máxima centralizado (tablet não estica).
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setOrientation(LinearLayout.HORIZONTAL);
+        wrapper.setGravity(Gravity.CENTER_HORIZONTAL);
+        wrapper.addView(root, new LinearLayout.LayoutParams(
+                contentMaxWidthPx(), ViewGroup.LayoutParams.WRAP_CONTENT));
+        scroll.addView(wrapper, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return scroll;
     }

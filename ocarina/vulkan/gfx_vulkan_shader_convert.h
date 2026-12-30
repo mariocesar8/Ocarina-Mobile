@@ -31,7 +31,7 @@ namespace VulkanShaderConvert {
 
 // Versão do conversor: entra na chave do cache de SPIR-V em disco. Mudar a
 // conversão = incrementar aqui para invalidar caches antigos.
-inline constexpr int kConverterVersion = 1;
+inline constexpr int kConverterVersion = 2;
 
 // Locations fixas por semântica. aInputN/vInputN = 8 + N (N >= 1).
 inline int AttributeLocation(const std::string& name) {
@@ -122,7 +122,7 @@ inline std::string ConvertFragmentShader(const std::string& glsl) {
     // Uniforms soltos -> push constants (nomes preservados). O bloco é
     // inserido no lugar da primeira declaração; as demais são removidas.
     static const char* kPushBlock =
-        "layout(push_constant) uniform Fast3DPushConstants {\n"
+        "layout(push_constant, std430) uniform Fast3DPushConstants {\n"
         "    int frame_count;\n"
         "    float noise_scale;\n"
         "    int texture_width[2];\n"

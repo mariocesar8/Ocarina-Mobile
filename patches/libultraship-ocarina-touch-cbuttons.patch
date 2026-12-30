@@ -27,30 +27,33 @@ index b5298b8..2d7c9d4 100644
  
  namespace Ship {
  
-@@ -38,6 +42,41 @@ void ControlDeck::Init(uint8_t* controllerBits) {
+@@ -38,6 +42,44 @@ void ControlDeck::Init(uint8_t* controllerBits) {
          mPorts[0]->GetConnectedController()->AddDefaultMappings(PhysicalDeviceType::Mouse);
          mPorts[0]->GetConnectedController()->AddDefaultMappings(PhysicalDeviceType::SDLGamepad);
      }
 +
 +#ifdef __ANDROID__
 +    // OCARINA_TOUCH_CBUTTONS (Ocarina Mobile): os botoes de item/ocarina do
-+    // overlay touch injetam X/Y/RB/Guide no joystick virtual SDL, entao esses
-+    // botoes precisam mapear para os C-buttons. Usuarios existentes ja tem
++    // overlay touch injetam D-pad (esq/baixo/dir/cima) no joystick virtual
++    // SDL, entao o D-pad precisa mapear para os C-buttons (o mesmo vale
++    // para o D-pad do controle fisico: itens no D-pad, pedido do Cesar).
++    // Usuarios existentes ja tem
 +    // config salva (HasConfig) e nunca receberiam isso so mudando os defaults,
 +    // por isso garantimos os mapeamentos aqui, uma unica vez: so adiciona (e
-+    // salva) se ainda nao existir mapeamento com esse id. Um controle fisico
-+    // ganha os mesmos botoes de item. O mapeamento right-stick -> C-buttons
-+    // NAO e removido (controle fisico preservado); o touch e que nao injeta
-+    // mais RX/RY, que era a causa de arrastar a camera abrir foco/item.
++    // salva) se ainda nao existir mapeamento com esse id. O mapeamento
++    // right-stick -> C-buttons
++    // e removido pelo patch OCARINA_GAMEPAD (analogico direito so camera);
++    // o touch nao injeta RX/RY, que era a causa de arrastar a camera
++    // abrir foco/item.
 +    if (auto controller = mPorts[0]->GetConnectedController(); controller != nullptr) {
 +        const struct {
 +            CONTROLLERBUTTONS_T bitmask;
 +            SDL_GameControllerButton sdlButton;
 +        } kTouchCButtons[] = {
-+            { BTN_CLEFT, SDL_CONTROLLER_BUTTON_X },
-+            { BTN_CDOWN, SDL_CONTROLLER_BUTTON_Y },
-+            { BTN_CRIGHT, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
-+            { BTN_CUP, SDL_CONTROLLER_BUTTON_GUIDE },
++            { BTN_CLEFT, SDL_CONTROLLER_BUTTON_DPAD_LEFT },
++            { BTN_CDOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN },
++            { BTN_CRIGHT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
++            { BTN_CUP, SDL_CONTROLLER_BUTTON_DPAD_UP },
 +        };
 +        for (const auto& cButton : kTouchCButtons) {
 +            auto button = controller->GetButtonByBitmask(cButton.bitmask);

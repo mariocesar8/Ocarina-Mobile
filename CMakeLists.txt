@@ -214,6 +214,7 @@ target_compile_definitions(libultraship PUBLIC INCLUDE_MPQ_SUPPORT)
 # Fast3D são gerados por variante, não dá para pré-compilar todos).
 option(OCARINA_ENABLE_VULKAN "Ocarina Mobile: backend Vulkan beta (experimental)" OFF)
 if(OCARINA_ENABLE_VULKAN)
+    message(STATUS "Ocarina Mobile: Vulkan beta LIGADA (MUITO EXPERIMENTAL; fallback OpenGL ES em runtime)")
     include(FetchContent)
     # glslang: só as bibliotecas necessárias (glslang + SPIRV + resource
     # limits), sem executáveis/testes/otimizador (SPIRV-Tools não é buscado).
@@ -225,10 +226,12 @@ if(OCARINA_ENABLE_VULKAN)
     set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
     set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
         glslang
         GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
         GIT_TAG 14.2.0
+        GIT_SHALLOW TRUE
     )
     FetchContent_MakeAvailable(glslang)
     target_link_libraries(libultraship PRIVATE glslang SPIRV glslang-default-resource-limits)
@@ -238,11 +241,17 @@ if(OCARINA_ENABLE_VULKAN)
         ${CMAKE_CURRENT_SOURCE_DIR}/ocarina/vulkan)
     target_compile_definitions(libultraship PUBLIC ENABLE_VULKAN)
     FetchContent_GetProperties(ImGui SOURCE_DIR OCARINA_IMGUI_SOURCE_DIR)
+    if(NOT OCARINA_IMGUI_SOURCE_DIR)
+        message(FATAL_ERROR "OCARINA_ENABLE_VULKAN: fonte do ImGui nao encontrada (FetchContent ImGui).")
+    endif()
     target_sources(ImGui PRIVATE
         ${OCARINA_IMGUI_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
     if(CMAKE_SYSTEM_NAME STREQUAL "Android")
         # libvulkan.so do NDK (Vulkan 1.0 a partir da API 24 = minSdk).
         find_library(OCARINA_VULKAN_LIBRARY vulkan)
+        if(NOT OCARINA_VULKAN_LIBRARY)
+            message(FATAL_ERROR "OCARINA_ENABLE_VULKAN: libvulkan nao encontrada no NDK.")
+        endif()
         target_link_libraries(libultraship PUBLIC ${OCARINA_VULKAN_LIBRARY})
         target_link_libraries(ImGui PUBLIC ${OCARINA_VULKAN_LIBRARY})
     else()
@@ -250,6 +259,8 @@ if(OCARINA_ENABLE_VULKAN)
         target_link_libraries(libultraship PUBLIC Vulkan::Vulkan)
         target_link_libraries(ImGui PUBLIC Vulkan::Vulkan)
     endif()
+else()
+    message(STATUS "Ocarina Mobile: Vulkan beta desligada (padrao; OpenGL ES). Ligar com -DOCARINA_ENABLE_VULKAN=ON")
 endif()
 add_subdirectory(ZAPDTR/ZAPD ${CMAKE_BINARY_DIR}/ZAPD)
 add_subdirectory(OTRExporter)

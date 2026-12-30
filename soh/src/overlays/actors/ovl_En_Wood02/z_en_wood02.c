@@ -99,22 +99,22 @@ static f32 sSpawnCos;
 
 static f32 sSpawnSin;
 
-s32 EnWood02_SpawnZoneCheck(EnWood02* this, PlayState* play, Vec3f* pos) {
+// Ocarina Mobile: as CVars de distancia chegam ja lidas de
+// EnWood02_SpawnOffspring (uma leitura por arvore-mae, nao 2 por checagem
+// x 5 checagens por quadro).
+s32 EnWood02_SpawnZoneCheck(EnWood02* this, PlayState* play, Vec3f* pos, s32 drawDistanceMultiplier,
+                            s32 widescreenCulling, s32 excludeGlitchActors) {
     f32 phi_f12;
 
     SkinMatrix_Vec3fMtxFMultXYZW(&play->viewProjectionMtxF, pos, &this->actor.projectedPos, &this->actor.projectedW);
 
     // #region SOH [Enhancement] Use the extended culling calculation
-    // Ocarina Mobile: ler cada CVar uma vez e reaproveitar no calculo
-    // (antes eram 4 buscas por checagem, 5 checagens por arvore-mae).
-    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
-    s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
     if (drawDistanceMultiplier > 1 || widescreenCulling) {
         bool shipShouldDraw = false;
         bool shipShouldUpdate = false;
         return Ship_CalcShouldDrawAndUpdateEx(play, &this->actor, &this->actor.projectedPos, this->actor.projectedW,
                                               &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
-                                              widescreenCulling);
+                                              widescreenCulling, excludeGlitchActors);
     }
     // #endregion
 
@@ -139,6 +139,9 @@ void EnWood02_SpawnOffspring(EnWood02* this, PlayState* play) {
     s16 extraRot;
     s16 childParams;
     s32 i;
+    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+    s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
+    s32 excludeGlitchActors = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
 
     for (i = 4; i >= 0; i--) {
         if ((this->unk_14E[i] & 0x7F) == 0) {
@@ -152,7 +155,8 @@ void EnWood02_SpawnOffspring(EnWood02* this, PlayState* play) {
             childPos.x = (sSpawnDistance[i] * sSpawnSin) + this->actor.home.pos.x;
             childPos.y = this->actor.home.pos.y;
             childPos.z = (sSpawnDistance[i] * sSpawnCos) + this->actor.home.pos.z;
-            if (EnWood02_SpawnZoneCheck(this, play, &childPos)) {
+            if (EnWood02_SpawnZoneCheck(this, play, &childPos, drawDistanceMultiplier, widescreenCulling,
+                                        excludeGlitchActors)) {
                 if ((this->unk_14E[i] & 0x80) != 0) {
                     childParams = (0xFF00 | (this->actor.params + 1));
                 } else {

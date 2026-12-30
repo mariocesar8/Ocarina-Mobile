@@ -1,3 +1,28 @@
+<p align="center"><img src="docs/logo.svg" alt="Ocarina Mobile" width="220"></p>
+
+# Ocarina Mobile — 0.1.0-beta
+
+**Primeira beta.** Saímos da alpha; a 1.0 fica para a primeira versão oficial.
+
+O Ocarina Mobile é uma experiência Android própria para Ocarina of Time:
+launcher temático, desempenho otimizado, FPS até 120, controles touchscreen
+e físicos, mods/texturas e distribuição por APK. **Sem ROM incluída** — cada
+pessoa fornece seus próprios arquivos de jogo legalmente.
+
+> Este port é totalmente baseado no Ship of Harkinian (SoH). É graças ao
+> trabalho deles que consegui modificar o jogo, deixar ele com cara de
+> Android — a cara que a gente estava precisando — e melhorar o desempenho
+> também, algo de que gostei bastante.
+
+**Ocarina Mobile** — por **César Davi**, com apoio de Muse, GPT e Gemini.
+
+- OpenGL ES é o padrão estável; **Vulkan é MUITO EXPERIMENTAL**, com retorno
+  automático para OpenGL ES se falhar, e ainda não foi validada em aparelho.
+- Novidades desta beta: veja o [CHANGELOG](CHANGELOG.md).
+- Créditos e licenças do código aberto de origem estão mantidos abaixo.
+
+---
+
 # Ship of Harkinian — Android, iOS, and tvOS
 
 Linkzenic's Android, iOS, and Apple TV ports of [Harbour Masters' Ship of Harkinian](https://github.com/HarbourMasters/Shipwright), together in one repository.
@@ -81,6 +106,10 @@ Place compatible `.otr` or `.o2r` packs in the `mods` directory inside the activ
 Report port-specific problems in [this repository's Issues](https://github.com/linkzenic/Shipwright-Ports/issues). Include your device, OS version, exact app version, reproduction steps, and whether mods are enabled. Remove personal information from logs before sharing them. Never upload ROMs or extracted game archives.
 
 ## Credits and development
+
+**Ocarina Mobile** — por **César Davi**, com apoio de Muse, GPT e Gemini.
+
+Este port é totalmente baseado no Ship of Harkinian (SoH). É graças ao trabalho deles que consegui modificar o jogo, deixar ele com cara de Android — a cara que a gente estava precisando — e melhorar o desempenho também, algo de que gostei bastante.
 
 Ship of Harkinian is developed by **Harbour Masters and its contributors**, building on the Ocarina of Time decompilation project and libultraship. Linkzenic maintains the platform adaptations in this repository.
 

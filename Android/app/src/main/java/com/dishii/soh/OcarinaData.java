@@ -52,6 +52,12 @@ public final class OcarinaData {
     public static final String PREF_TOUCH_FACE_BUTTON_LAYOUT = "touchFaceButtonLayout";
     public static final String PREF_TOUCH_LEFT_STICK_FLOATING = "touchLeftStickFloating";
     public static final String PREF_BACKGROUND_VIDEO_ENABLED = "backgroundVideoEnabled";
+    /** Repetir o vídeo de fundo em loop (padrão ligado); desligado, toca uma vez. */
+    public static final String PREF_BACKGROUND_VIDEO_LOOP = "backgroundVideoLoop";
+    /** Nome da ROM escolhida na pasta raiz (várias podem coexistir). */
+    public static final String PREF_ACTIVE_ROM = "ocarinaActiveRom";
+    /** Chave liga/desliga de Texturas/Mods (tudo da pasta mods de uma vez). */
+    public static final String PREF_MODS_ENABLED = "ocarinaModsEnabled";
 
     // ------------------------------------------------- Controles (Essencial Hyrule)
     // Preferências dos controles touchscreen programáticos
@@ -73,7 +79,7 @@ public final class OcarinaData {
     public static final int STICK_MODE_FLOATING = 0;
     public static final int STICK_MODE_FIXED = 1;
     public static final int STICK_MODE_INVISIBLE = 2;
-    /** Largura da área do analógico, em % da tela (30–60, padrão 44). */
+    /** Largura da área do analógico, em % da tela (30–60, padrão 34; menor = mais centro livre para a câmera). */
     public static final String PREF_STICK_AREA = "ocarinaStickArea";
     /** Sensibilidade da câmera por arrastar, em % (50–200, padrão 100). */
     public static final String PREF_CAMERA_SENSITIVITY = "ocarinaCameraSensitivity";
@@ -90,6 +96,8 @@ public final class OcarinaData {
     public static final int CONTROLS_VISIBILITY_AUTO = 0;
     public static final int CONTROLS_VISIBILITY_SHOW = 1;
     public static final int CONTROLS_VISIBILITY_HIDE = 2;
+    /** Vibração do controle físico (rumble), padrão ligada. */
+    public static final String PREF_GAMEPAD_RUMBLE = "ocarinaGamepadRumble";
     /** Painel de desempenho no jogo (FPS/RAM/CPU), padrão desligado. */
     public static final String PREF_PERF_PANEL = "ocarinaPerfPanel";
     /** Resumo da última sessão com painel ligado (para o log exportado). */
@@ -271,8 +279,42 @@ public final class OcarinaData {
      * ROM detectada na pasta raiz (arquivo .z64/.n64/.v64, ex.: OOT.z64),
      * ou null se nenhuma. Prefere "OOT.z64" (nome usado na importação).
      */
+    /** Todas as ROMs (.z64/.n64/.v64) na pasta raiz, em ordem de nome. */
+    public static List<File> listRomFiles(Context context) {
+        List<File> result = new ArrayList<>();
+        File[] files = dataRoot(context).listFiles();
+        if (files != null) {
+            for (File file : files) {
+                String name = file.getName().toLowerCase();
+                if (file.isFile() && (name.endsWith(".z64")
+                        || name.endsWith(".n64") || name.endsWith(".v64"))) {
+                    result.add(file);
+                }
+            }
+        }
+        Collections.sort(result,
+                (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        return result;
+    }
+
+    /** Marca qual ROM da pasta raiz é a escolhida para abrir/extrair. */
+    public static void setActiveRom(Context context, File rom) {
+        prefs(context).edit()
+                .putString(PREF_ACTIVE_ROM, rom == null ? null : rom.getName())
+                .apply();
+    }
+
     public static File findRomFile(Context context) {
         File root = dataRoot(context);
+        // ROM escolhida explicitamente na tela Arquivos do jogo tem
+        // prioridade; sem escolha (ou arquivo sumiu), vale a regra antiga.
+        String active = prefs(context).getString(PREF_ACTIVE_ROM, null);
+        if (active != null && !active.isEmpty()) {
+            File chosen = new File(root, active);
+            if (chosen.isFile()) {
+                return chosen;
+            }
+        }
         File imported = new File(root, "OOT.z64");
         if (imported.isFile()) {
             return imported;
@@ -572,6 +614,36 @@ public final class OcarinaData {
             sb.append(mods.get(i));
         }
         return setCVarString(context, "gSettings.EnabledMods", sb.toString());
+    }
+
+    /**
+     * Chave única de Texturas/Mods: ligada, TODOS os pacotes da pasta mods
+     * entram no jogo (EnabledMods com todos os nomes + AltAssets ligado);
+     * desligada, nenhum entra. Sem seleção item a item.
+     */
+    public static boolean setAllModsEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(PREF_MODS_ENABLED, enabled).apply();
+        StringBuilder sb = new StringBuilder();
+        if (enabled) {
+            for (File mod : listModFiles(context)) {
+                if (sb.length() > 0) {
+                    sb.append('|');
+                }
+                sb.append(modName(mod));
+            }
+        }
+        boolean ok = setCVarString(context, "gSettings.EnabledMods", sb.toString());
+        ok = setCVarInt(context, "gSettings.AltAssets", enabled ? 1 : 0) && ok;
+        return ok;
+    }
+
+    /** Estado da chave de Texturas/Mods (migra do AltAssets antigo). */
+    public static boolean areModsEnabled(Context context) {
+        SharedPreferences prefs = prefs(context);
+        if (prefs.contains(PREF_MODS_ENABLED)) {
+            return prefs.getBoolean(PREF_MODS_ENABLED, true);
+        }
+        return getCVarInt(context, "gSettings.AltAssets", 1) != 0;
     }
 
     // ---------------------------------------------------------------- Arquivos

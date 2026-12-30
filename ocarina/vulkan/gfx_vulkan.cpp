@@ -1,9 +1,14 @@
-// Ocarina Mobile — backend Vulkan (BETA), fase 3: shaders SPIR-V
-// (prism + conversor GLSL 450 + glslang embutido, cache em disco), pipelines
-// com cache por estado, texturas/descriptors, DrawTriangles com ring buffer
-// desenhando direto na swapchain. Fases 1-2: seleção/fallback, swapchain +
-// clear + present, ciclo de vida Android, ImGui Vulkan. Framebuffer do
-// jogo/MSAA/resolve/readback = fase 4. Ver gfx_vulkan.h e PLANO-VULKAN.md.
+// Ocarina Mobile — backend Vulkan (BETA), fase 5: probe antes da seleção,
+// trial com janela/surface/swapchain reais antes de comprometer (fallback
+// OpenGL ES na mesma abertura), shutdown ordenado, ciclo de vida revisado.
+// Fase 4: framebuffer interno
+// próprio (cor RGBA8 + depth, MSAA com resolve, resolução interna real),
+// apresentação via ImGui::Image, copy/readback/GetPixelDepth/SelectTextureFb,
+// pós-filtro FXAA/upscale, present mode por VSync/refresh/limitador.
+// Fases 1-3: seleção/fallback, swapchain + present, ciclo de vida Android,
+// ImGui Vulkan, shaders SPIR-V (prism + conversor + glslang, cache em
+// disco), pipelines, texturas, DrawTriangles com ring buffer.
+// Ver gfx_vulkan.h e PLANO-VULKAN.md.
 // Sem ENABLE_VULKAN, este arquivo é vazio e o jogo usa OpenGL ES como sempre.
 #ifdef ENABLE_VULKAN
 
@@ -25,7 +30,7 @@
 #include <prism/processor.h>
 
 #include <glslang/Public/ShaderLang.h>
-#include <glslang/SPIRV/GlslangToSpv.h>
+#include <SPIRV/GlslangToSpv.h> // raiz do repo glslang e o include dir (SPIRV/, nao glslang/SPIRV/)
 #if __has_include(<glslang/Public/ResourceLimits.h>)
 #include <glslang/Public/ResourceLimits.h>
 #else
@@ -50,7 +55,7 @@ namespace {
 // destruir/recriar objetos Vulkan acontece na thread de render.
 int LifecycleEventWatch(void* userdata, SDL_Event* event) {
     auto* state = static_cast<std::atomic<int>*>(userdata);
-    if (event->type == SDL_APP_WILLENTERBACKGROUND) {
+    if (event->type == SDL_APP_WILLENTERBACKGROUND || event->type == SDL_APP_TERMINATING) {
         state->store(1);
     } else if (event->type == SDL_APP_DIDENTERFOREGROUND) {
         state->store(2);
@@ -102,6 +107,10 @@ bool CompileGlslToSpirv(const std::string& source, EShLanguage stage, std::vecto
         SPDLOG_ERROR("[Vulkan beta] glslang link falhou: {}", program.getInfoLog());
         return false;
     }
+    if (program.getIntermediate(stage) == nullptr) {
+        SPDLOG_ERROR("[Vulkan beta] glslang sem intermediario apos link.");
+        return false;
+    }
     glslang::SpvOptions options;
     options.disableOptimizer = true; // sem SPIRV-Tools embutido
     glslang::GlslangToSpv(*program.getIntermediate(stage), spirv, &options);
@@ -119,13 +128,180 @@ prism::ContextTypes* append_formula(prism::ContextTypes* _, prism::ContextTypes*
                                     prism::ContextTypes* a_only_alpha, prism::ContextTypes* a_alpha,
                                     prism::ContextTypes* a_first_cycle);
 
+bool VulkanProbe() {
+    // Fase 5: ver gfx_vulkan.h. Sem SDL e sem janela: só loader + driver.
+    // O link direto com libvulkan.so é seguro a partir da API 24 (minSdk):
+    // a biblioteca existe mesmo em aparelho sem GPU Vulkan — é o loader que
+    // responde "sem device/driver" aqui, e aí caímos para OpenGL ES.
+    static std::atomic<int> cached{ -1 }; // -1 desconhecido, 0 sem suporte, 1 ok
+    int known = cached.load();
+    if (known >= 0) {
+        return known == 1;
+    }
+    auto fail = [](const char* reason) {
+        SPDLOG_WARN("[Vulkan beta] Probe: {}; usando OpenGL ES nesta abertura. "
+                    "A opcao Vulkan continua no launcher para tentar de novo.",
+                    reason);
+        cached.store(0);
+        return false;
+    };
+
+    // Extensões de instance da surface desta plataforma (as mesmas que o
+    // SDL pede em VulkanInitCore; aqui sem janela para perguntar ao SDL).
+    std::vector<const char*> wantedExtensions = { VK_KHR_SURFACE_EXTENSION_NAME };
+#ifdef __ANDROID__
+    // Literal: a macro VK_KHR_ANDROID_SURFACE_EXTENSION_NAME só existe com
+    // VK_USE_PLATFORM_ANDROID_KHR definido, o que o build não garante.
+    wantedExtensions.push_back("VK_KHR_android_surface");
+#endif
+    uint32_t extCount = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr) != VK_SUCCESS || extCount == 0) {
+        return fail("loader Vulkan sem extensoes de instance (driver ausente?)");
+    }
+    std::vector<VkExtensionProperties> instanceExts(extCount);
+    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, instanceExts.data());
+    for (const char* wanted : wantedExtensions) {
+        bool found = false;
+        for (const auto& ext : instanceExts) {
+            if (std::strcmp(ext.extensionName, wanted) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            SPDLOG_WARN("[Vulkan beta] Probe: extensao de instance {} ausente; usando OpenGL ES.", wanted);
+            cached.store(0);
+            return false;
+        }
+    }
+
+    VkApplicationInfo appInfo{};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = "Ocarina Mobile";
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 3, 0);
+    appInfo.pEngineName = "libultraship/Fast3D";
+    appInfo.apiVersion = VK_API_VERSION_1_0; // garantido a partir da API 24 (minSdk)
+
+    VkInstanceCreateInfo instanceInfo{};
+    instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instanceInfo.pApplicationInfo = &appInfo;
+    instanceInfo.enabledExtensionCount = (uint32_t)wantedExtensions.size();
+    instanceInfo.ppEnabledExtensionNames = wantedExtensions.data();
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult result = vkCreateInstance(&instanceInfo, nullptr, &instance);
+    if (result != VK_SUCCESS) {
+        SPDLOG_WARN("[Vulkan beta] Probe: vkCreateInstance falhou (VkResult {}); usando OpenGL ES.",
+                    (int)result);
+        cached.store(0);
+        return false;
+    }
+
+    uint32_t deviceCount = 0;
+    vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
+    std::vector<VkPhysicalDevice> devices(deviceCount);
+    if (deviceCount > 0) {
+        vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
+    }
+
+    // Mesmo critério de VulkanInitCore (menos present na surface, que exige
+    // janela — isso o trial valida depois): swapchain + fila gráfica +
+    // formato de depth, e logical device criado de verdade.
+    for (VkPhysicalDevice candidate : devices) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(candidate, &props);
+        if (props.apiVersion < VK_API_VERSION_1_0) {
+            continue;
+        }
+        uint32_t devExtCount = 0;
+        vkEnumerateDeviceExtensionProperties(candidate, nullptr, &devExtCount, nullptr);
+        std::vector<VkExtensionProperties> deviceExts(devExtCount);
+        vkEnumerateDeviceExtensionProperties(candidate, nullptr, &devExtCount, deviceExts.data());
+        bool hasSwapchain = false;
+        bool hasMirrorClamp = false;
+        for (const auto& ext : deviceExts) {
+            if (std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                hasSwapchain = true;
+            }
+            if (std::strcmp(ext.extensionName, "VK_KHR_sampler_mirror_clamp_to_edge") == 0) {
+                hasMirrorClamp = true;
+            }
+        }
+        if (!hasSwapchain) {
+            continue;
+        }
+        uint32_t queueCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &queueCount, nullptr);
+        std::vector<VkQueueFamilyProperties> queues(queueCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &queueCount, queues.data());
+        uint32_t graphicsFamily = UINT32_MAX;
+        for (uint32_t i = 0; i < queueCount; i++) {
+            if (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                graphicsFamily = i;
+                break;
+            }
+        }
+        if (graphicsFamily == UINT32_MAX) {
+            continue;
+        }
+        bool hasDepth = false;
+        for (VkFormat format : { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM }) {
+            VkFormatProperties formatProps{};
+            vkGetPhysicalDeviceFormatProperties(candidate, format, &formatProps);
+            if (formatProps.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                hasDepth = true;
+                break;
+            }
+        }
+        if (!hasDepth) {
+            continue;
+        }
+
+        const float queuePriority = 1.0f;
+        VkDeviceQueueCreateInfo queueInfo{};
+        queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queueInfo.queueFamilyIndex = graphicsFamily;
+        queueInfo.queueCount = 1;
+        queueInfo.pQueuePriorities = &queuePriority;
+        std::vector<const char*> deviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        if (hasMirrorClamp) {
+            deviceExtensions.push_back("VK_KHR_sampler_mirror_clamp_to_edge");
+        }
+        VkDeviceCreateInfo deviceInfo{};
+        deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        deviceInfo.queueCreateInfoCount = 1;
+        deviceInfo.pQueueCreateInfos = &queueInfo;
+        deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
+        deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
+
+        VkDevice device = VK_NULL_HANDLE;
+        if (vkCreateDevice(candidate, &deviceInfo, nullptr, &device) != VK_SUCCESS) {
+            continue; // tenta o próximo device, se houver
+        }
+        vkDestroyDevice(device, nullptr);
+        SPDLOG_INFO("[Vulkan beta] Probe ok: {} (Vulkan {}.{}.{}).", props.deviceName,
+                    VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
+                    VK_VERSION_PATCH(props.apiVersion));
+        vkDestroyInstance(instance, nullptr);
+        cached.store(1);
+        return true;
+    }
+
+    vkDestroyInstance(instance, nullptr);
+    return fail("nenhum device Vulkan com fila grafica + swapchain + depth neste aparelho/driver");
+}
+
 GfxRenderingAPIVulkan::~GfxRenderingAPIVulkan() {
     ShutdownVulkan();
 }
 
 void GfxRenderingAPIVulkan::ShutdownVulkan() {
     if (mEventWatchRegistered) {
-        SDL_DelEventWatch(LifecycleEventWatch, &mLifecycleState);
+        // O Destroy() do window backend (SDL_Quit) roda antes deste destrutor;
+        // so remover o watch se o SDL ainda estiver de pe.
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            SDL_DelEventWatch(LifecycleEventWatch, &mLifecycleState);
+        }
         mEventWatchRegistered = false;
     }
     if (mDevice != VK_NULL_HANDLE) {
@@ -134,6 +310,39 @@ void GfxRenderingAPIVulkan::ShutdownVulkan() {
     ImGuiShutdown();
     DestroySwapchain();
     if (mDevice != VK_NULL_HANDLE) {
+        // Fase 4: framebuffers internos (descriptors do ImGui ja morreram
+        // com o pool dele no ImGuiShutdown; so imagens/views/framebuffers).
+        for (auto& fb : mFrameBuffers) {
+            fb.imguiDescriptor = VK_NULL_HANDLE;
+            fb.imguiDescriptorView = VK_NULL_HANDLE;
+            DestroyFramebufferImagesNow(fb);
+        }
+        if (mPostPipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(mDevice, mPostPipeline, nullptr);
+            mPostPipeline = VK_NULL_HANDLE;
+        }
+        if (mPostVertexModule != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(mDevice, mPostVertexModule, nullptr);
+            mPostVertexModule = VK_NULL_HANDLE;
+        }
+        if (mPostFragmentModule != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(mDevice, mPostFragmentModule, nullptr);
+            mPostFragmentModule = VK_NULL_HANDLE;
+        }
+        if (mPostPipelineLayout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(mDevice, mPostPipelineLayout, nullptr);
+            mPostPipelineLayout = VK_NULL_HANDLE;
+        }
+        if (mReadbackBuffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(mDevice, mReadbackBuffer, nullptr);
+            mReadbackBuffer = VK_NULL_HANDLE;
+            mReadbackMapped = nullptr;
+        }
+        if (mReadbackMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, mReadbackMemory, nullptr);
+            mReadbackMemory = VK_NULL_HANDLE;
+            mReadbackSize = 0;
+        }
         // Fase 3: pipelines/shaders/texturas/samplers/ring buffers.
         SavePipelineCache();
         ProcessRetired(true);
@@ -174,6 +383,11 @@ void GfxRenderingAPIVulkan::ShutdownVulkan() {
             vkDestroySampler(mDevice, sampler, nullptr);
         }
         mSamplerCache.clear();
+        if (mLinearClampSampler != VK_NULL_HANDLE) {
+            vkDestroySampler(mDevice, mLinearClampSampler, nullptr);
+            mLinearClampSampler = VK_NULL_HANDLE;
+        }
+        mFbTextureSampler = VK_NULL_HANDLE; // pertence ao cache de samplers
         if (mPipelineCache != VK_NULL_HANDLE) {
             vkDestroyPipelineCache(mDevice, mPipelineCache, nullptr);
             mPipelineCache = VK_NULL_HANDLE;
@@ -215,6 +429,18 @@ void GfxRenderingAPIVulkan::ShutdownVulkan() {
             vkDestroyRenderPass(mDevice, mRenderPass, nullptr);
             mRenderPass = VK_NULL_HANDLE;
         }
+        if (mRenderPassSwapchainLoad != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(mDevice, mRenderPassSwapchainLoad, nullptr);
+            mRenderPassSwapchainLoad = VK_NULL_HANDLE;
+        }
+        for (auto& [samples, pass] : mFbRenderPasses) {
+            vkDestroyRenderPass(mDevice, pass, nullptr);
+        }
+        mFbRenderPasses.clear();
+        if (mRenderPassPost != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(mDevice, mRenderPassPost, nullptr);
+            mRenderPassPost = VK_NULL_HANDLE;
+        }
         if (mCommandPool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(mDevice, mCommandPool, nullptr);
             mCommandPool = VK_NULL_HANDLE;
@@ -234,6 +460,16 @@ void GfxRenderingAPIVulkan::ShutdownVulkan() {
     }
     mPhysicalDevice = VK_NULL_HANDLE;
     mFrameActive = false;
+    mRecording = false;
+    mOpenPassFb = -1;
+    mWindow = nullptr; // janela é do gfx_sdl2 (ou do trial, que a destrói)
+}
+
+void GfxRenderingAPIVulkan::ShutdownForWindowDestroy() {
+    // Fase 5: chamado pelo gfx_sdl2::Destroy antes de SDL_DestroyWindow/
+    // SDL_Quit. Idempotente: o destrutor chama ShutdownVulkan de novo e
+    // encontra tudo nulo.
+    ShutdownVulkan();
 }
 
 bool GfxRenderingAPIVulkan::CreateSurface() {
@@ -256,7 +492,55 @@ bool GfxRenderingAPIVulkan::CreateSurface() {
     return true;
 }
 
+bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width, uint32_t height, int32_t posX,
+                                            int32_t posY) {
+    // Fase 5: trial antes de comprometer (ver gfx_vulkan.h). SDL_Init é
+    // refcounted; o gfx_sdl2 chama de novo na inicialização normal.
+    if (IsInitialized()) {
+        return true;
+    }
+    SDL_Init(SDL_INIT_VIDEO);
+    char title[512];
+    snprintf(title, sizeof(title), "%s (Vulkan)", gameName != nullptr ? gameName : "Ocarina Mobile");
+#ifdef __IOS__
+    Uint32 flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN;
+#else
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_VULKAN;
+#endif
+    SDL_Window* window = SDL_CreateWindow(title, posX, posY, (int)width, (int)height, flags);
+    if (window == nullptr) {
+        // SDL_CreateWindow com SDL_WINDOW_VULKAN falha se libvulkan.so ou as
+        // extensões de surface não existirem no aparelho.
+        SPDLOG_WARN("[Vulkan beta] Trial: SDL_CreateWindow(Vulkan) falhou: {}; caindo para OpenGL ES.",
+                    SDL_GetError());
+        return false;
+    }
+    if (!VulkanInitCore(window)) {
+        SPDLOG_WARN("[Vulkan beta] Trial falhou; caindo para OpenGL ES nesta abertura.");
+        SDL_DestroyWindow(window);
+        mWindow = nullptr;
+        return false;
+    }
+    return true;
+}
+
 bool GfxRenderingAPIVulkan::VulkanInit(SDL_Window* window) {
+    // Fase 5: com o trial, o núcleo já existe e aqui só entra o ImGui.
+    if (!IsInitialized() && !VulkanInitCore(window)) {
+        return false;
+    }
+    if (!mImGuiInitialized && !InitImGui()) {
+        ShutdownVulkan();
+        return false;
+    }
+    if (!mEventWatchRegistered) {
+        SDL_AddEventWatch(LifecycleEventWatch, &mLifecycleState);
+        mEventWatchRegistered = true;
+    }
+    return true;
+}
+
+bool GfxRenderingAPIVulkan::VulkanInitCore(SDL_Window* window) {
     if (IsInitialized()) {
         return true;
     }
@@ -305,8 +589,7 @@ bool GfxRenderingAPIVulkan::VulkanInit(SDL_Window* window) {
     }
 
     uint32_t deviceCount = 0;
-    vkEnumeratePhysicalDevices(mInstance, &deviceCount, nullptr);
-    if (deviceCount == 0) {
+    if (vkEnumeratePhysicalDevices(mInstance, &deviceCount, nullptr) != VK_SUCCESS || deviceCount == 0) {
         SPDLOG_ERROR("[Vulkan beta] Nenhum VkPhysicalDevice encontrado.");
         ShutdownVulkan();
         return false;
@@ -361,6 +644,18 @@ bool GfxRenderingAPIVulkan::VulkanInit(SDL_Window* window) {
     }
     vkGetPhysicalDeviceProperties(mPhysicalDevice, &mDeviceProps);
     vkGetPhysicalDeviceMemoryProperties(mPhysicalDevice, &mMemoryProps);
+    // MSAA efetivo (fase 4): maior sample count suportado para cor E depth
+    // como framebuffer (o passe exige os dois iguais).
+    {
+        VkSampleCountFlags counts = mDeviceProps.limits.framebufferColorSampleCounts &
+                                    mDeviceProps.limits.framebufferDepthSampleCounts;
+        mMaxSamples = 1;
+        for (uint32_t candidate : { 2u, 4u, 8u }) {
+            if (counts & (VkSampleCountFlags)candidate) {
+                mMaxSamples = candidate;
+            }
+        }
+    }
 
     // Depth do render pass da swapchain (fase 3): D32 como o Metal, com
     // fallbacks. Stencil não é usado pelo jogo.
@@ -416,6 +711,15 @@ bool GfxRenderingAPIVulkan::VulkanInit(SDL_Window* window) {
         return false;
     }
     mSwapchainFormat = ChooseSurfaceFormat(formats).format;
+    if (mSwapchainFormat == VK_FORMAT_B8G8R8A8_SRGB || mSwapchainFormat == VK_FORMAT_R8G8B8A8_SRGB) {
+        // sRGB (fase 4): o caminho OpenGL escreve sem conversao (FB RGB8 +
+        // conversao no shader quando o modo sRGB esta ligado). Formato
+        // *_SRGB na swapchain aplicaria linear->sRGB na escrita e lavaria a
+        // imagem; so acontece se o aparelho nao oferecer UNORM.
+        SPDLOG_WARN("[Vulkan beta] Swapchain em formato sRGB ({}); imagem pode ficar lavada. "
+                    "OpenGL ES nao tem esse problema neste aparelho.",
+                    (int)mSwapchainFormat);
+    }
 
     if (!CreateRenderPass() || !CreateCommandPoolAndBuffers() || !CreateSyncObjects()) {
         ShutdownVulkan();
@@ -425,28 +729,33 @@ bool GfxRenderingAPIVulkan::VulkanInit(SDL_Window* window) {
     mVsyncEnabled = QueryVsyncEnabled();
     mSwapchainDirty = true;
     if (!CreateSwapchain()) {
-        // Extent 0 transitório não é fatal: StartFrame recria quando houver
-        // tamanho válido. Outros erros já foram logados.
+        if (!mSwapchainExtentZero) {
+            // Fase 5: falha dura de swapchain no trial = fallback OpenGL ES,
+            // nunca tela preta. Extent 0 transitório não é fatal: StartFrame
+            // recria quando houver tamanho válido.
+            SPDLOG_ERROR("[Vulkan beta] Swapchain falhou na inicializacao.");
+            ShutdownVulkan();
+            return false;
+        }
         SPDLOG_WARN("[Vulkan beta] Swapchain adiada (sem tamanho valido ainda).");
     }
 
-    if (!InitImGui()) {
+    // Recursos de desenho antes do ImGui: assim o pipeline cache ja existe
+    // para o ImGui_ImplVulkan_Init reaproveitar. Fase 5: sem eles o jogo
+    // não renderiza, então no trial isso é falha (fallback), não aviso.
+    if (!EnsureDrawResources()) {
+        SPDLOG_ERROR("[Vulkan beta] Recursos de desenho nao criados na inicializacao.");
         ShutdownVulkan();
         return false;
     }
-    if (!EnsureDrawResources()) {
-        SPDLOG_WARN("[Vulkan beta] Recursos de desenho nao criados; jogo nao renderiza nesta sessao.");
-    }
-
-    SDL_AddEventWatch(LifecycleEventWatch, &mLifecycleState);
-    mEventWatchRegistered = true;
 
     SPDLOG_INFO("[Vulkan beta] Device pronto: {} (Vulkan {}.{}.{}), swapchain {}x{}, {} imagens, "
-                "present {}. Fase 3: jogo direto na swapchain (beta, sem teste no aparelho).",
+                "present mode {}, refresh {} Hz, MSAA max {}x. Fases 4-5: framebuffer interno, "
+                "probe/trial/fallback (beta, sem teste no aparelho).",
                 mDeviceProps.deviceName, VK_VERSION_MAJOR(mDeviceProps.apiVersion),
                 VK_VERSION_MINOR(mDeviceProps.apiVersion), VK_VERSION_PATCH(mDeviceProps.apiVersion),
-                mSwapchainExtent.width, mSwapchainExtent.height, mSwapchainImages.size(),
-                mVsyncEnabled ? "FIFO/vsync" : "sem vsync");
+                mSwapchainExtent.width, mSwapchainExtent.height, mSwapchainImages.size(), (int)mPresentMode,
+                mRefreshRate, mMaxSamples);
     return true;
 }
 
@@ -456,6 +765,33 @@ bool GfxRenderingAPIVulkan::QueryVsyncEnabled() const {
         return true;
     }
     return context->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1) != 0;
+}
+
+int GfxRenderingAPIVulkan::QueryTargetFps() const {
+    // FPS de interpolacao escolhido no launcher (20/30/60/90/120); o
+    // limitador por software (SyncFramerateWithTime) ja paceia nesse alvo
+    // antes do present, com ou sem vsync, igual ao caminho OpenGL.
+    auto context = Ship::Context::GetInstance();
+    if (context == nullptr || context->GetConsoleVariables() == nullptr) {
+        return 60;
+    }
+    if (context->GetConsoleVariables()->GetInteger("gSettings.MatchRefreshRate", 0) != 0) {
+        return (int)mRefreshRate;
+    }
+    int fps = context->GetConsoleVariables()->GetInteger("gSettings.InterpolationFPS", 20);
+    return fps > 0 ? fps : 60;
+}
+
+uint32_t GfxRenderingAPIVulkan::QueryRefreshRate() const {
+    if (mWindow == nullptr) {
+        return 60;
+    }
+    int display = SDL_GetWindowDisplayIndex(mWindow);
+    SDL_DisplayMode mode{};
+    if (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) {
+        return (uint32_t)mode.refresh_rate;
+    }
+    return 60;
 }
 
 VkSurfaceFormatKHR GfxRenderingAPIVulkan::ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats) const {
@@ -488,44 +824,185 @@ VkSurfaceFormatKHR GfxRenderingAPIVulkan::ChooseSurfaceFormat(const std::vector<
 
 VkPresentModeKHR GfxRenderingAPIVulkan::ChoosePresentMode(const std::vector<VkPresentModeKHR>& modes,
                                                           bool vsync) const {
-    if (!vsync) {
-        // MAILBOX (triple buffer, sem tear) é o ideal sem vsync; IMMEDIATE
-        // pode rasgar, mas respeita o pedido de desligar o vsync.
+    auto has = [&modes](VkPresentModeKHR wanted) {
         for (auto mode : modes) {
-            if (mode == VK_PRESENT_MODE_MAILBOX_KHR) {
-                return mode;
+            if (mode == wanted) {
+                return true;
             }
         }
-        for (auto mode : modes) {
-            if (mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
-                return mode;
-            }
-        }
+        return false;
+    };
+    // Pacing (fase 4): o limitador por software ja segura o frame no FPS
+    // alvo antes do present. Com vsync ligado e alvo ABAIXO do refresh
+    // (ex.: 60 FPS numa tela de 90/120 Hz, ou 20/30 em qualquer tela),
+    // FIFO somaria uma segunda espera alinhada ao vsync (pacing duplo:
+    // jitter e latencia). MAILBOX nao rasga, nao bloqueia o present e a
+    // tela mostra o frame mais recente no vsync: quem paceia e so o
+    // limitador. Com alvo >= refresh (90/120 FPS em tela 90/120, ou
+    // "acompanhar a tela"), FIFO e o vsync classico e evita renderizar
+    // frames descartados (bateria/calor). Sem vsync: MAILBOX, senao
+    // IMMEDIATE (rasga, mas e o pedido), senao FIFO.
+    int targetFps = QueryTargetFps();
+    if (vsync && targetFps >= (int)mRefreshRate) {
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    if (has(VK_PRESENT_MODE_MAILBOX_KHR)) {
+        return VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+    if (!vsync && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+        return VK_PRESENT_MODE_IMMEDIATE_KHR;
     }
     return VK_PRESENT_MODE_FIFO_KHR; // sempre disponível; é o vsync
 }
 
-bool GfxRenderingAPIVulkan::CreateRenderPass() {
-    // Cor + depth (fase 3). Clear de cor verde bem escuro (loadOp) e depth
-    // 1.0 a cada frame; ClearFramebuffer usa vkCmdClearAttachments.
-    VkAttachmentDescription attachments[2]{};
-    attachments[0].format = mSwapchainFormat;
-    attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+namespace {
 
-    attachments[1].format = mDepthFormat;
-    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+// Dependencias externas dos passes do jogo: o passe le/escreve cor (blend
+// le o destino) e depth; antes dele pode ter havido amostragem (ImGui/
+// SelectTextureFb), blit ou readback da mesma imagem, e depois idem.
+// As barreiras explicitas de layout entre passes fazem a sincronizacao
+// fina; estas dependencias cobrem o uso como attachment.
+void FillGamePassDependencies(VkSubpassDependency dependencies[2]) {
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+}
+
+VkAttachmentDescription ColorAttachment(VkFormat format, VkSampleCountFlagBits samples,
+                                        VkAttachmentLoadOp loadOp, VkImageLayout initialLayout) {
+    VkAttachmentDescription attachment{};
+    attachment.format = format;
+    attachment.samples = samples;
+    attachment.loadOp = loadOp;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = initialLayout;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    return attachment;
+}
+
+VkAttachmentDescription DepthAttachment(VkFormat format, VkSampleCountFlagBits samples,
+                                        VkAttachmentLoadOp loadOp) {
+    VkAttachmentDescription attachment{};
+    attachment.format = format;
+    attachment.samples = samples;
+    attachment.loadOp = loadOp;
+    // STORE: depth precisa sobreviver a troca de alvo no meio do frame e
+    // ao fim do frame (GetPixelDepth le o frame anterior).
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    return attachment;
+}
+
+} // namespace
+
+bool GfxRenderingAPIVulkan::CreateRenderPass() {
+    // Dois passes compativeis para a swapchain (mesmos attachments; so o
+    // loadOp muda, e compatibilidade de pipeline ignora loadOp): CLEAR na
+    // primeira abertura do frame, LOAD nas reentradas (depois de blit de
+    // resolve/copy, ou ImGui por cima do jogo direto). O layout final nao
+    // e PRESENT_SRC: a transicao para present e explicita no FinishRender,
+    // para blit/readback poderem usar a imagem no meio do frame.
+    for (int variant = 0; variant < 2; variant++) {
+        bool clear = variant == 0;
+        VkAttachmentDescription attachments[2]{};
+        attachments[0] = ColorAttachment(mSwapchainFormat, VK_SAMPLE_COUNT_1_BIT,
+                                         clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                         clear ? VK_IMAGE_LAYOUT_UNDEFINED
+                                               : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        attachments[1] = DepthAttachment(mDepthFormat, VK_SAMPLE_COUNT_1_BIT,
+                                         clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
+
+        VkAttachmentReference colorRef{};
+        colorRef.attachment = 0;
+        colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference depthRef{};
+        depthRef.attachment = 1;
+        depthRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+        subpass.pDepthStencilAttachment = &depthRef;
+
+        VkSubpassDependency dependencies[2]{};
+        FillGamePassDependencies(dependencies);
+
+        VkRenderPassCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        info.attachmentCount = 2;
+        info.pAttachments = attachments;
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        info.dependencyCount = 2;
+        info.pDependencies = dependencies;
+
+        VkRenderPass& target = clear ? mRenderPass : mRenderPassSwapchainLoad;
+        if (vkCreateRenderPass(mDevice, &info, nullptr, &target) != VK_SUCCESS) {
+            SPDLOG_ERROR("[Vulkan beta] vkCreateRenderPass(swapchain {}) falhou.", clear ? "clear" : "load");
+            return false;
+        }
+    }
+    return true;
+}
+
+VkRenderPass GfxRenderingAPIVulkan::GetOrCreateFbRenderPass(uint32_t samples) {
+    auto it = mFbRenderPasses.find(samples);
+    if (it != mFbRenderPasses.end()) {
+        return it->second;
+    }
+    if (mDevice == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    // Framebuffer interno: cor RGBA8 UNORM (paridade GL_RGB8/Metal
+    // BGRA8Unorm; sem conversao sRGB na escrita), loadOp LOAD em cor e
+    // depth (conteudo preservado como no GL; clear e explicito). Com
+    // MSAA, cor+depth multisample e resolve para a imagem amostravel no
+    // fim do passe (como o Metal; o ResolveMSAAColorBuffer vira blit).
+    VkSampleCountFlagBits sampleBits = (VkSampleCountFlagBits)samples;
+    VkAttachmentDescription attachments[3]{};
+    attachments[0] = ColorAttachment(VK_FORMAT_R8G8B8A8_UNORM, sampleBits, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    attachments[1] = DepthAttachment(mDepthFormat, sampleBits, VK_ATTACHMENT_LOAD_OP_LOAD);
+    uint32_t attachmentCount = 2;
+    VkAttachmentReference resolveRef{};
+    if (samples > 1) {
+        attachments[2] = ColorAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                                         VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        attachmentCount = 3;
+        resolveRef.attachment = 2;
+        resolveRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
 
     VkAttachmentReference colorRef{};
     colorRef.attachment = 0;
@@ -538,37 +1015,65 @@ bool GfxRenderingAPIVulkan::CreateRenderPass() {
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorRef;
+    subpass.pResolveAttachments = samples > 1 ? &resolveRef : nullptr;
     subpass.pDepthStencilAttachment = &depthRef;
 
-    VkSubpassDependency dependency{};
-    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependency.dstSubpass = 0;
-    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dependency.srcAccessMask = 0;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency dependencies[2]{};
+    FillGamePassDependencies(dependencies);
 
     VkRenderPassCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    info.attachmentCount = 2;
+    info.attachmentCount = attachmentCount;
     info.pAttachments = attachments;
     info.subpassCount = 1;
     info.pSubpasses = &subpass;
-    info.dependencyCount = 1;
-    info.pDependencies = &dependency;
+    info.dependencyCount = 2;
+    info.pDependencies = dependencies;
 
-    VkResult result = vkCreateRenderPass(mDevice, &info, nullptr, &mRenderPass);
-    if (result != VK_SUCCESS) {
-        SPDLOG_ERROR("[Vulkan beta] vkCreateRenderPass falhou (VkResult {}).", (int)result);
-        return false;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(mDevice, &info, nullptr, &pass) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkCreateRenderPass(framebuffer {}x) falhou.", samples);
+        return VK_NULL_HANDLE;
     }
-    return true;
+    mFbRenderPasses[samples] = pass;
+    return pass;
+}
+
+VkRenderPass GfxRenderingAPIVulkan::GetOrCreatePostRenderPass() {
+    if (mRenderPassPost != VK_NULL_HANDLE || mDevice == VK_NULL_HANDLE) {
+        return mRenderPassPost;
+    }
+    // Pos-filtro: so cor RGBA8, sem depth; o triangulo de tela cheia
+    // escreve todos os pixels (loadOp DONT_CARE).
+    VkAttachmentDescription attachment = ColorAttachment(
+        VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkAttachmentReference colorRef{};
+    colorRef.attachment = 0;
+    colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorRef;
+    VkSubpassDependency dependencies[2]{};
+    FillGamePassDependencies(dependencies);
+    VkRenderPassCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    info.attachmentCount = 1;
+    info.pAttachments = &attachment;
+    info.subpassCount = 1;
+    info.pSubpasses = &subpass;
+    info.dependencyCount = 2;
+    info.pDependencies = dependencies;
+    if (vkCreateRenderPass(mDevice, &info, nullptr, &mRenderPassPost) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkCreateRenderPass(pos-filtro) falhou.");
+        mRenderPassPost = VK_NULL_HANDLE;
+    }
+    return mRenderPassPost;
 }
 
 bool GfxRenderingAPIVulkan::CreateSwapchain() {
+    mSwapchainExtentZero = false; // fase 5: só o extent 0 abaixo é transitório
     if (mDevice == VK_NULL_HANDLE || !mSurfaceValid || mSurface == VK_NULL_HANDLE) {
         return false;
     }
@@ -611,6 +1116,7 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
                                    caps.maxImageExtent.height);
     }
     if (extent.width == 0 || extent.height == 0) {
+        mSwapchainExtentZero = true;
         return false; // transitório (resume/rotação): tentar no próximo frame
     }
 
@@ -629,11 +1135,37 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
     info.imageColorSpace = surfaceFormat.colorSpace;
     info.imageExtent = extent;
     info.imageArrayLayers = 1;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+        SPDLOG_ERROR("[Vulkan beta] Surface nao suporta COLOR_ATTACHMENT na swapchain.");
+        return false;
+    }
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // Fase 4: blit de resolve/copy para a tela e readback da tela no meio
+    // do frame precisam de transfer; pedir so se a surface suportar.
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; // fila gráfica = present
     info.preTransform = caps.currentTransform;
+    // compositeAlpha precisa ser um dos suportados (OPAQUE nem sempre esta).
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & info.compositeAlpha) == 0) {
+        for (VkCompositeAlphaFlagBitsKHR candidate :
+             { VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+               VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR }) {
+            if (caps.supportedCompositeAlpha & candidate) {
+                info.compositeAlpha = candidate;
+                break;
+            }
+        }
+    }
+    mRefreshRate = QueryRefreshRate(); // pode ter mudado (60 <-> 90/120 Hz)
     info.presentMode = ChoosePresentMode(modes, mVsyncEnabled);
+    mPresentMode = info.presentMode;
+    mSwapchainUsage = info.imageUsage;
     info.clipped = VK_TRUE;
     info.oldSwapchain = VK_NULL_HANDLE; // a antiga já foi destruída
 
@@ -651,9 +1183,11 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
     vkGetSwapchainImagesKHR(mDevice, mSwapchain, &actualCount, mSwapchainImages.data());
 
     mSwapchainViews.resize(actualCount);
+    mSwapchainLayouts.assign(actualCount, VK_IMAGE_LAYOUT_UNDEFINED);
     mDepthImages.assign(actualCount, VK_NULL_HANDLE);
     mDepthMemories.assign(actualCount, VK_NULL_HANDLE);
     mDepthViews.assign(actualCount, VK_NULL_HANDLE);
+    mDepthLayouts.assign(actualCount, VK_IMAGE_LAYOUT_UNDEFINED);
     mSwapchainFramebuffers.resize(actualCount);
     mRenderFinished.resize(actualCount, VK_NULL_HANDLE);
     mImagesInFlight.assign(actualCount, VK_NULL_HANDLE);
@@ -684,7 +1218,8 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
         depthInfo.arrayLayers = 1;
         depthInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         depthInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-        depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        // TRANSFER_SRC: GetPixelDepth da tela (modo direto) le este depth.
+        depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         result = vkCreateImage(mDevice, &depthInfo, nullptr, &mDepthImages[i]);
@@ -766,6 +1301,7 @@ void GfxRenderingAPIVulkan::DestroySwapchain() {
         mSwapchain = VK_NULL_HANDLE;
         mSwapchainImages.clear();
         mSwapchainViews.clear();
+        mSwapchainLayouts.clear();
         mDepthImages.clear();
         mDepthMemories.clear();
         mDepthViews.clear();
@@ -802,6 +1338,8 @@ void GfxRenderingAPIVulkan::DestroySwapchain() {
     mDepthViews.clear();
     mDepthImages.clear();
     mDepthMemories.clear();
+    mDepthLayouts.clear();
+    mSwapchainLayouts.clear();
     for (auto sem : mRenderFinished) {
         if (sem != VK_NULL_HANDLE) {
             vkDestroySemaphore(mDevice, sem, nullptr);
@@ -884,12 +1422,13 @@ bool GfxRenderingAPIVulkan::InitImGui() {
     info.QueueFamily = mGraphicsQueueFamily;
     info.Queue = mGraphicsQueue;
     info.DescriptorPool = VK_NULL_HANDLE;
-    info.DescriptorPoolSize = 256; // pool interno do backend (fonte + AddTexture)
+    info.DescriptorPoolSize = 1024; // pool interno do backend (fonte + AddTexture)
     info.RenderPass = mRenderPass;
     info.Subpass = 0;
     info.MinImageCount = mMinImageCount;
     info.ImageCount = std::max<uint32_t>((uint32_t)mSwapchainImages.size(), mMinImageCount);
     info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    info.PipelineCache = mPipelineCache;
     info.CheckVkResultFn = CheckVkResult;
     if (!ImGui_ImplVulkan_Init(&info)) {
         SPDLOG_ERROR("[Vulkan beta] ImGui_ImplVulkan_Init falhou.");
@@ -912,7 +1451,13 @@ void GfxRenderingAPIVulkan::ImGuiNewFrame() {
 
 void GfxRenderingAPIVulkan::ImGuiRenderDrawData(ImDrawData* drawData) {
     if (mImGuiInitialized && mFrameActive && drawData != nullptr) {
-        ImGui_ImplVulkan_RenderDrawData(drawData, mFrames[mCurrentFrame].commandBuffer);
+        // Fase 4: o passe da tela abre sob demanda (o jogo pode ter
+        // desenhado no framebuffer interno; a imagem dele entra aqui via
+        // ImGui::Image, com menus/controles por cima).
+        if (EnsurePassOpen(0)) {
+            ImGui_ImplVulkan_RenderDrawData(drawData, mFrames[mCurrentFrame].commandBuffer);
+            mPassJustCleared = false;
+        }
     }
 }
 
@@ -926,10 +1471,85 @@ void GfxRenderingAPIVulkan::ImGuiShutdown() {
     }
 }
 
+void GfxRenderingAPIVulkan::AbortCurrentFrame(bool presentImage) {
+    // Pre-condicao: imagem adquirida, fence do slot resetada, frame nao
+    // submetido. Consome o semaforo de acquire (submit vazio esperando ele,
+    // se um segmento de readback ja nao o consumiu) e sinaliza
+    // renderFinished+fence; apresentar e opcional (surface morta nao
+    // apresenta). Sem isto o semaforo de acquire fica sinalizado e o
+    // proximo vkAcquireNextImageKHR com ele e uso invalido.
+    if (mRecording) {
+        EndOpenPass();
+        vkEndCommandBuffer(mFrames[mCurrentFrame].commandBuffer);
+        mRecording = false;
+    }
+    mFrameActive = false;
+    mOpenPassFb = -1;
+    // O command buffer gravado nao sera submetido: barreiras/desenhos dele
+    // nao aconteceram, entao os layouts rastreados nao valem mais. Marcar
+    // UNDEFINED forca transicao descartando conteudo no proximo uso
+    // (correto, no maximo um frame de framebuffer perdido num erro raro).
+    for (auto& layout : mSwapchainLayouts) {
+        layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    for (auto& layout : mDepthLayouts) {
+        layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    for (auto& fb : mFrameBuffers) {
+        fb.colorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        fb.msaaLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        fb.depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    FrameSync& frame = mFrames[mCurrentFrame];
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    if (!mAcquireConsumed) {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &frame.imageAvailable;
+        submit.pWaitDstStageMask = &waitStage;
+    }
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &mRenderFinished[mCurrentImage];
+    if (vkQueueSubmit(mGraphicsQueue, 1, &submit, frame.inFlight) != VK_SUCCESS) {
+        // Device provavelmente perdido: nao apresentar esperando semaforo
+        // que nunca sinaliza.
+        mSwapchainDirty = true;
+        mCurrentFrame = (mCurrentFrame + 1) % kFramesInFlight;
+        return;
+    }
+    if (presentImage) {
+        VkPresentInfoKHR present{};
+        present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &mRenderFinished[mCurrentImage];
+        present.swapchainCount = 1;
+        present.pSwapchains = &mSwapchain;
+        present.pImageIndices = &mCurrentImage;
+        VkResult result = vkQueuePresentKHR(mGraphicsQueue, &present);
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+            mSwapchainDirty = true;
+            if (result == VK_ERROR_SURFACE_LOST_KHR) {
+                mSurfaceValid = false;
+            }
+        } else {
+            mLastPresentedImage = mCurrentImage;
+        }
+    }
+    mFrameSerial++;
+    mCurrentFrame = (mCurrentFrame + 1) % kFramesInFlight;
+}
+
 void GfxRenderingAPIVulkan::OnSurfaceLost() {
     // Thread de render (HandleEvents ou StartFrame via flag do watch).
     mInBackground = true;
-    mFrameActive = false;
+    if (mFrameActive) {
+        // Normalmente eventos sao processados entre frames; se a surface
+        // morrer no meio de um frame gravando, abortar sem apresentar
+        // (nunca abandonar fence resetada/semaforo de acquire sinalizado).
+        // Framebuffers internos sobrevivem (device continua vivo).
+        AbortCurrentFrame(false);
+    }
     if (mDevice != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(mDevice);
     }
@@ -1015,12 +1635,83 @@ bool GfxRenderingAPIVulkan::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags u
         vkBindBufferMemory(mDevice, buffer, memory, 0) != VK_SUCCESS) {
         vkDestroyBuffer(mDevice, buffer, nullptr);
         buffer = VK_NULL_HANDLE;
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+        }
         return false;
     }
     if (mapped != nullptr) {
         if (vkMapMemory(mDevice, memory, 0, size, 0, mapped) != VK_SUCCESS) {
+            vkDestroyBuffer(mDevice, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+            vkFreeMemory(mDevice, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+            *mapped = nullptr;
             return false;
         }
+    }
+    return true;
+}
+
+bool GfxRenderingAPIVulkan::CreateImage2D(uint32_t width, uint32_t height, VkFormat format, uint32_t samples,
+                                          VkImageUsageFlags usage, VkImage& image, VkDeviceMemory& memory,
+                                          VkImageView& view) {
+    image = VK_NULL_HANDLE;
+    memory = VK_NULL_HANDLE;
+    view = VK_NULL_HANDLE;
+    VkImageCreateInfo imageInfo{};
+    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = format;
+    imageInfo.extent = { width, height, 1 };
+    imageInfo.mipLevels = 1;
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = (VkSampleCountFlagBits)samples;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = usage;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(mDevice, &imageInfo, nullptr, &image) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(mDevice, image, &req);
+    VkMemoryAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (alloc.memoryTypeIndex == UINT32_MAX) {
+        alloc.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, 0);
+    }
+    if (alloc.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(mDevice, &alloc, nullptr, &memory) != VK_SUCCESS ||
+        vkBindImageMemory(mDevice, image, memory, 0) != VK_SUCCESS) {
+        vkDestroyImage(mDevice, image, nullptr);
+        image = VK_NULL_HANDLE;
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+        }
+        return false;
+    }
+    VkImageViewCreateInfo viewInfo{};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = format;
+    bool isDepth = format == mDepthFormat;
+    viewInfo.subresourceRange.aspectMask = isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (isDepth && mDepthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
+        viewInfo.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    viewInfo.subresourceRange.levelCount = 1;
+    viewInfo.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(mDevice, &viewInfo, nullptr, &view) != VK_SUCCESS) {
+        vkDestroyImage(mDevice, image, nullptr);
+        vkFreeMemory(mDevice, memory, nullptr);
+        image = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        return false;
     }
     return true;
 }
@@ -1087,8 +1778,10 @@ void GfxRenderingAPIVulkan::SaveShaderCache(uint64_t id0, uint32_t id1, const st
     if (dir.empty()) {
         return;
     }
-    std::ofstream out(dir + "/" + ShaderCacheName(id0, id1, (int)mCurrentFilterMode, mSrgbMode),
-                      std::ios::binary | std::ios::trunc);
+    // Escrita atomica: .tmp + rename (crash no meio nao deixa cache truncado
+    // que pareca valido).
+    std::string path = dir + "/" + ShaderCacheName(id0, id1, (int)mCurrentFilterMode, mSrgbMode);
+    std::ofstream out(path + ".tmp", std::ios::binary | std::ios::trunc);
     if (!out) {
         return;
     }
@@ -1098,6 +1791,20 @@ void GfxRenderingAPIVulkan::SaveShaderCache(uint64_t id0, uint32_t id1, const st
     out.write(reinterpret_cast<const char*>(&fsWords), 4);
     out.write(reinterpret_cast<const char*>(vs.data()), vsWords * 4);
     out.write(reinterpret_cast<const char*>(fs.data()), fsWords * 4);
+    out.close();
+    if (out) {
+        std::error_code ec;
+        std::filesystem::rename(path + ".tmp", path, ec);
+    }
+}
+
+void GfxRenderingAPIVulkan::RemoveShaderCache(uint64_t id0, uint32_t id1) {
+    std::string dir = CacheDirectory();
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(dir + "/" + ShaderCacheName(id0, id1, (int)mCurrentFilterMode, mSrgbMode), ec);
 }
 
 void GfxRenderingAPIVulkan::LoadPipelineCache() {
@@ -1108,6 +1815,23 @@ void GfxRenderingAPIVulkan::LoadPipelineCache() {
         if (in) {
             data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
+    }
+    // Validar o header do cache (spec: dados de outro device/driver/UUID nao
+    // devem ser entregues ao driver; arquivo truncado/corrompido tambem nao).
+    if (data.size() >= 32) {
+        uint32_t headerSize = 0, headerVersion = 0, vendorId = 0, deviceId = 0;
+        std::memcpy(&headerSize, data.data(), 4);
+        std::memcpy(&headerVersion, data.data() + 4, 4);
+        std::memcpy(&vendorId, data.data() + 8, 4);
+        std::memcpy(&deviceId, data.data() + 12, 4);
+        bool uuidMatches = std::memcmp(data.data() + 16, mDeviceProps.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+        if (headerSize < 32 || headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+            vendorId != mDeviceProps.vendorID || deviceId != mDeviceProps.deviceID || !uuidMatches) {
+            SPDLOG_WARN("[Vulkan beta] Pipeline cache incompativel com o device; ignorando.");
+            data.clear();
+        }
+    } else {
+        data.clear();
     }
     VkPipelineCacheCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -1137,10 +1861,17 @@ void GfxRenderingAPIVulkan::SavePipelineCache() {
     if (vkGetPipelineCacheData(mDevice, mPipelineCache, &size, data.data()) != VK_SUCCESS) {
         return;
     }
-    std::ofstream out(dir + "/pipeline_cache.bin", std::ios::binary | std::ios::trunc);
+    std::ofstream out(dir + "/pipeline_cache.bin.tmp", std::ios::binary | std::ios::trunc);
     if (out) {
         out.write(reinterpret_cast<const char*>(data.data()), size);
-        mPipelineCacheDirty = false;
+        out.close();
+        if (out) {
+            std::error_code ec;
+            std::filesystem::rename(dir + "/pipeline_cache.bin.tmp", dir + "/pipeline_cache.bin", ec);
+            if (!ec) {
+                mPipelineCacheDirty = false;
+            }
+        }
     }
 }
 
@@ -1165,7 +1896,8 @@ bool GfxRenderingAPIVulkan::EnsureDrawResources() {
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layoutInfo.bindingCount = 6;
     layoutInfo.pBindings = bindings;
-    if (vkCreateDescriptorSetLayout(mDevice, &layoutInfo, nullptr, &mDescriptorLayout) != VK_SUCCESS) {
+    if (mDescriptorLayout == VK_NULL_HANDLE &&
+        vkCreateDescriptorSetLayout(mDevice, &layoutInfo, nullptr, &mDescriptorLayout) != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkCreateDescriptorSetLayout falhou.");
         return false;
     }
@@ -1180,12 +1912,15 @@ bool GfxRenderingAPIVulkan::EnsureDrawResources() {
     pipelineLayoutInfo.pSetLayouts = &mDescriptorLayout;
     pipelineLayoutInfo.pushConstantRangeCount = 1;
     pipelineLayoutInfo.pPushConstantRanges = &pushRange;
-    if (vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &mPipelineLayout) != VK_SUCCESS) {
+    if (mPipelineLayout == VK_NULL_HANDLE &&
+        vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &mPipelineLayout) != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkCreatePipelineLayout falhou.");
         return false;
     }
 
-    LoadPipelineCache();
+    if (mPipelineCache == VK_NULL_HANDLE) {
+        LoadPipelineCache();
+    }
 
     for (auto& frame : mFrames) {
         // Pool por slot, resetado no StartFrame após a fence: um descriptor
@@ -1198,26 +1933,51 @@ bool GfxRenderingAPIVulkan::EnsureDrawResources() {
         poolInfo.maxSets = 8192;
         poolInfo.poolSizeCount = 1;
         poolInfo.pPoolSizes = &poolSize;
-        if (vkCreateDescriptorPool(mDevice, &poolInfo, nullptr, &frame.descriptorPool) != VK_SUCCESS) {
+        if (frame.descriptorPool == VK_NULL_HANDLE &&
+            vkCreateDescriptorPool(mDevice, &poolInfo, nullptr, &frame.descriptorPool) != VK_SUCCESS) {
             SPDLOG_ERROR("[Vulkan beta] vkCreateDescriptorPool falhou.");
             return false;
         }
-        if (!CreateBuffer(kVertexRingSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        if (frame.vertexBuffer == VK_NULL_HANDLE &&
+            !CreateBuffer(kVertexRingSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           frame.vertexBuffer, frame.vertexMemory, &frame.vertexMapped)) {
             SPDLOG_ERROR("[Vulkan beta] Falha ao criar ring buffer de vertices.");
             return false;
         }
-        frame.vertexOffset = 0;
     }
 
     // Textura dummy 1x1 branca para slots não usados.
     const uint8_t white[4] = { 255, 255, 255, 255 };
-    if (!UploadTextureImage(mDummyTexture, white, 1, 1)) {
+    if (mDummyTexture.view == VK_NULL_HANDLE && !UploadTextureImage(mDummyTexture, white, 1, 1)) {
         SPDLOG_ERROR("[Vulkan beta] Falha ao criar textura dummy.");
         return false;
     }
-    mDummyTexture.sampler = GetOrCreateSampler(false, 2, 2); // nearest + clamp
+    if (mDummyTexture.sampler == VK_NULL_HANDLE) {
+        mDummyTexture.sampler = GetOrCreateSampler(false, 2, 2); // nearest + clamp
+    }
+    if (mDummyTexture.sampler == VK_NULL_HANDLE) {
+        SPDLOG_ERROR("[Vulkan beta] Falha ao criar sampler dummy.");
+        return false;
+    }
+    // Sampler de apresentacao (framebuffer via ImGui, pos-filtro): sempre
+    // linear+clamp, como o GL_LINEAR do clrbuf no OpenGL, independente do
+    // modo de filtro de textura do jogo.
+    if (mLinearClampSampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo samplerInfo{};
+        samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        samplerInfo.magFilter = VK_FILTER_LINEAR;
+        samplerInfo.minFilter = VK_FILTER_LINEAR;
+        samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samplerInfo.maxLod = 0.0f;
+        if (vkCreateSampler(mDevice, &samplerInfo, nullptr, &mLinearClampSampler) != VK_SUCCESS) {
+            SPDLOG_ERROR("[Vulkan beta] Falha ao criar sampler linear de apresentacao.");
+            return false;
+        }
+    }
 
     mDrawResourcesReady = true;
 
@@ -1280,15 +2040,18 @@ void GfxRenderingAPIVulkan::RetireTextureImage(TextureVulkan& texture) {
         texture.imguiDescriptor == VK_NULL_HANDLE) {
         return;
     }
-    // Draws já gravados (este frame e frames em voo) podem referenciar a
-    // imagem/descriptor antigos: destruir só depois que terminarem.
+    // Draws ja gravados (este frame e frames em voo) podem referenciar a
+    // imagem/descriptor antigos: destruir so depois que terminarem.
     Retired retired;
     retired.serial = mFrameSerial;
-    retired.image = texture.image;
-    retired.memory = texture.memory;
-    retired.view = texture.view;
+    if (texture.image != VK_NULL_HANDLE) {
+        retired.images.push_back({ texture.image, texture.memory });
+    }
+    if (texture.view != VK_NULL_HANDLE) {
+        retired.views.push_back(texture.view);
+    }
     retired.imguiDescriptor = texture.imguiDescriptor;
-    mRetired.push_back(retired);
+    mRetired.push_back(std::move(retired));
     texture.image = VK_NULL_HANDLE;
     texture.memory = VK_NULL_HANDLE;
     texture.view = VK_NULL_HANDLE;
@@ -1303,23 +2066,26 @@ void GfxRenderingAPIVulkan::ProcessRetired(bool forceAll) {
     std::vector<Retired> keep;
     for (auto& retired : mRetired) {
         if (!forceAll && retired.serial + kFramesInFlight > mFrameSerial) {
-            keep.push_back(retired);
+            keep.push_back(std::move(retired));
             continue;
         }
         if (retired.imguiDescriptor != VK_NULL_HANDLE && mImGuiInitialized) {
             ImGui_ImplVulkan_RemoveTexture(retired.imguiDescriptor);
         }
-        if (retired.view != VK_NULL_HANDLE) {
-            vkDestroyImageView(mDevice, retired.view, nullptr);
+        for (auto framebuffer : retired.framebuffers) {
+            vkDestroyFramebuffer(mDevice, framebuffer, nullptr);
         }
-        if (retired.image != VK_NULL_HANDLE) {
-            vkDestroyImage(mDevice, retired.image, nullptr);
+        for (auto view : retired.views) {
+            vkDestroyImageView(mDevice, view, nullptr);
         }
-        if (retired.memory != VK_NULL_HANDLE) {
-            vkFreeMemory(mDevice, retired.memory, nullptr);
+        for (auto& [image, memory] : retired.images) {
+            vkDestroyImage(mDevice, image, nullptr);
+            if (memory != VK_NULL_HANDLE) {
+                vkFreeMemory(mDevice, memory, nullptr);
+            }
         }
     }
-    mRetired = keep;
+    mRetired = std::move(keep);
 }
 
 bool GfxRenderingAPIVulkan::UploadTextureImage(TextureVulkan& texture, const uint8_t* rgba, uint32_t width,
@@ -1327,6 +2093,7 @@ bool GfxRenderingAPIVulkan::UploadTextureImage(TextureVulkan& texture, const uin
     if (!IsInitialized() || rgba == nullptr || width == 0 || height == 0) {
         return false;
     }
+    const uint32_t srcWidth = width;
     width = std::min(width, (uint32_t)GetMaxTextureSize());
     height = std::min(height, (uint32_t)GetMaxTextureSize());
 
@@ -1383,8 +2150,16 @@ bool GfxRenderingAPIVulkan::UploadTextureImage(TextureVulkan& texture, const uin
         vkFreeMemory(mDevice, memory, nullptr);
         return false;
     }
-    // Cópia síncrona: o ponteiro do chamador morre no retorno.
-    std::memcpy(mapped, rgba, (size_t)stagingSize);
+    // Cópia síncrona: o ponteiro do chamador morre no retorno. Com clamp de
+    // largura, copiar linha a linha respeitando o stride da origem.
+    if (srcWidth == width) {
+        std::memcpy(mapped, rgba, (size_t)stagingSize);
+    } else {
+        for (uint32_t row = 0; row < height; row++) {
+            std::memcpy(static_cast<uint8_t*>(mapped) + (size_t)row * width * 4,
+                        rgba + (size_t)row * srcWidth * 4, (size_t)width * 4);
+        }
+    }
     vkUnmapMemory(mDevice, stagingMemory);
 
     VkCommandBufferAllocateInfo cmdAlloc{};
@@ -1493,7 +2268,7 @@ std::optional<std::string> LoadShaderTemplate(const std::string& path) {
         return std::nullopt;
     }
     auto res = std::static_pointer_cast<Ship::Shader>(context->GetResourceManager()->LoadResource(path, true, init));
-    if (res == nullptr) {
+    if (res == nullptr || res->GetRawPointer() == nullptr) {
         return std::nullopt;
     }
     return *static_cast<std::string*>(res->GetRawPointer());
@@ -1706,6 +2481,9 @@ VkPipeline GfxRenderingAPIVulkan::GetOrCreatePipeline(const PipelineKey& key) {
         if (vkCreateShaderModule(mDevice, &vsInfo, nullptr, &shader->vertexModule) != VK_SUCCESS ||
             vkCreateShaderModule(mDevice, &fsInfo, nullptr, &shader->fragmentModule) != VK_SUCCESS) {
             SPDLOG_ERROR("[Vulkan beta] vkCreateShaderModule falhou.");
+            // SPIR-V pode ter vindo de cache corrompido: apagar para a
+            // proxima abertura regenerar em vez de falhar para sempre.
+            RemoveShaderCache(shader->shaderId0, shader->shaderId1);
             shader->failed = true;
             return VK_NULL_HANDLE;
         }
@@ -1766,7 +2544,9 @@ VkPipeline GfxRenderingAPIVulkan::GetOrCreatePipeline(const PipelineKey& key) {
 
     VkPipelineMultisampleStateCreateInfo multisample{};
     multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; // MSAA = fase 4
+    // MSAA real (fase 4): samples do alvo; sem sample shading nem
+    // alpha-to-coverage, como o GL (resolve e media simples das amostras).
+    multisample.rasterizationSamples = (VkSampleCountFlagBits)key.samples;
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
     depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -1815,7 +2595,15 @@ VkPipeline GfxRenderingAPIVulkan::GetOrCreatePipeline(const PipelineKey& key) {
     info.pColorBlendState = &colorBlend;
     info.pDynamicState = &dynamicState;
     info.layout = mPipelineLayout;
-    info.renderPass = mRenderPass;
+    // Passe compativel com o alvo: tela (formato da swapchain, 1 sample)
+    // ou framebuffer interno (RGBA8, samples do MSAA). Se os formatos
+    // coincidirem, os passes sao compativeis entre si de qualquer forma.
+    info.renderPass = (key.samples == 1 && key.colorFormat == mSwapchainFormat)
+                          ? mRenderPass
+                          : GetOrCreateFbRenderPass(key.samples);
+    if (info.renderPass == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
     info.subpass = 0;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -1844,9 +2632,15 @@ void GfxRenderingAPIVulkan::SelectTexture(int tile, uint32_t textureId) {
     }
     mCurrentTextureIds[tile] = textureId;
     mCurrentTile = tile;
+    if (tile == 0) {
+        mFbTextureId = -1; // textura normal substitui o framebuffer do slot 0
+    }
 }
 
 void GfxRenderingAPIVulkan::UploadTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height) {
+    if (mCurrentTile == 0 && mFbTextureId >= 0) {
+        return; // slot 0 e o framebuffer amostrado, nao uma textura de upload
+    }
     uint32_t id = mCurrentTextureIds[mCurrentTile];
     if (id == 0 || rgba32Buf == nullptr || width == 0 || height == 0) {
         return;
@@ -1866,6 +2660,12 @@ void GfxRenderingAPIVulkan::UploadTexture(const uint8_t* rgba32Buf, uint32_t wid
 
 void GfxRenderingAPIVulkan::SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) {
     if (sampler < 0 || sampler >= 6) {
+        return;
+    }
+    if (sampler == 0 && mFbTextureId >= 0) {
+        if (IsInitialized() && mDrawResourcesReady) {
+            mFbTextureSampler = GetOrCreateSampler(linear_filter, cms, cmt);
+        }
         return;
     }
     uint32_t id = mCurrentTextureIds[sampler];
@@ -1924,61 +2724,91 @@ void GfxRenderingAPIVulkan::SetUseAlpha(bool useAlpha) {
     mUseAlpha = useAlpha;
 }
 
+void GfxRenderingAPIVulkan::TargetExtent(int fbId, uint32_t& width, uint32_t& height) const {
+    if (fbId > 0 && fbId < (int)mFrameBuffers.size()) {
+        const FramebufferVulkan& fb = mFrameBuffers[fbId];
+        width = fb.imagesValid && fb.allocWidth > 0 ? fb.allocWidth : fb.width;
+        height = fb.imagesValid && fb.allocHeight > 0 ? fb.allocHeight : fb.height;
+    } else {
+        width = mSwapchainExtent.width;
+        height = mSwapchainExtent.height;
+    }
+}
+
 void GfxRenderingAPIVulkan::TransformRect(int x, int y, int width, int height, float& outX, float& outY,
                                           float& outW, float& outH) const {
-    // Alvo lógico: framebuffer corrente (jogo desenhando direto na
-    // swapchain na fase 3) ou janela (fb 0). Coordenadas vêm em origem
-    // inferior (estilo GL); convertemos para origem superior e escalamos
-    // para caber na swapchain preservando aspecto (letterbox), como o
-    // ImGui::Image faria com o framebuffer na fase 4.
+    // Coordenadas do interpreter: origem inferior (estilo GL/Metal). Alvo
+    // Vulkan: origem superior. Framebuffer interno (fase 4): o interpreter
+    // ja escalou viewport/scissor para o tamanho do framebuffer (resolucao
+    // interna real), entao e 1:1 com inversao de Y, como o Metal
+    // (originY = altura - y - height). Letterbox/esticar acontece depois,
+    // na Gui, ao apresentar a imagem. Tela (fb 0, modo direto a 100%): as
+    // coordenadas ja incluem o offset da janela do jogo; so escala das
+    // dimensoes da janela para a swapchain (rotacao transitoria).
     float srcW = (float)mSwapchainExtent.width;
     float srcH = (float)mSwapchainExtent.height;
+    float scaleX = 1.0f, scaleY = 1.0f;
     if (mCurrentFrameBuffer > 0 && mCurrentFrameBuffer < (int)mFrameBuffers.size()) {
-        srcW = (float)mFrameBuffers[mCurrentFrameBuffer].width;
-        srcH = (float)mFrameBuffers[mCurrentFrameBuffer].height;
-    } else if (!mFrameBuffers.empty() && mFrameBuffers[0].width > 0) {
+        uint32_t targetW = 0, targetH = 0;
+        TargetExtent(mCurrentFrameBuffer, targetW, targetH);
+        srcW = (float)targetW;
+        srcH = (float)targetH;
+    } else if (!mFrameBuffers.empty() && mFrameBuffers[0].width > 0 && mFrameBuffers[0].height > 0) {
         srcW = (float)mFrameBuffers[0].width;
         srcH = (float)mFrameBuffers[0].height;
-    }
-    float scaleX = 1.0f, scaleY = 1.0f;
-    float offsetX = 0.0f, offsetY = 0.0f;
-    if (srcW > 0 && srcH > 0 && mSwapchainExtent.width > 0 && mSwapchainExtent.height > 0) {
-        // "Tela cheia (esticar)" do launcher: mesma CVar que o caminho
-        // OpenGL usa no Gui::DrawGame (IgnoreAspectCorrection). Estica o
-        // framebuffer pra preencher a swapchain toda, distorcendo se a
-        // proporção renderizada difere da tela. Sem ela, letterbox.
-        bool stretch = false;
-        auto context = Ship::Context::GetInstance();
-        if (context != nullptr && context->GetConsoleVariables() != nullptr) {
-            stretch = context->GetConsoleVariables()->GetInteger(
-                          "gSettings.AdvancedResolution.IgnoreAspectCorrection", 0) != 0;
-        }
-        if (stretch) {
+        if (mSwapchainExtent.width > 0 && mSwapchainExtent.height > 0) {
             scaleX = (float)mSwapchainExtent.width / srcW;
             scaleY = (float)mSwapchainExtent.height / srcH;
-        } else {
-            scaleX = scaleY =
-                std::min((float)mSwapchainExtent.width / srcW, (float)mSwapchainExtent.height / srcH);
-            offsetX = ((float)mSwapchainExtent.width - srcW * scaleX) / 2.0f;
-            offsetY = ((float)mSwapchainExtent.height - srcH * scaleY) / 2.0f;
         }
     }
     float topY = srcH - (float)y - (float)height;
-    outX = offsetX + (float)x * scaleX;
-    outY = offsetY + topY * scaleY;
+    outX = (float)x * scaleX;
+    outY = topY * scaleY;
     outW = (float)width * scaleX;
     outH = (float)height * scaleY;
 }
 
 void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
-    if (!mFrameActive || !IsInitialized() || mCurrentShader == nullptr || buf_vbo_num_tris == 0) {
+    if (!mFrameActive || !IsInitialized() || mCurrentShader == nullptr || buf_vbo_num_tris == 0 ||
+        buf_vbo == nullptr || buf_vbo_len == 0) {
         return;
     }
     if (!EnsureDrawResources()) {
         return;
     }
+    if (mDummyTexture.view == VK_NULL_HANDLE || mDummyTexture.sampler == VK_NULL_HANDLE ||
+        mFrames[mCurrentFrame].descriptorPool == VK_NULL_HANDLE ||
+        mFrames[mCurrentFrame].vertexBuffer == VK_NULL_HANDLE ||
+        mFrames[mCurrentFrame].vertexMapped == nullptr) {
+        return;
+    }
+    // SelectTextureFb (fase 4): framebuffer amostrado no slot 0 precisa
+    // estar em SHADER_READ_ONLY antes do passe abrir (barreira fora de
+    // render pass). Amostrar o proprio alvo e feedback (indefinido no GL
+    // tambem); so avisa.
+    if (mFbTextureId > 0 && mFbTextureId < (int)mFrameBuffers.size() &&
+        EnsureFramebufferImages(mFbTextureId)) {
+        FramebufferVulkan& fbTex = mFrameBuffers[mFbTextureId];
+        if (fbTex.colorLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            EndOpenPass();
+            TransitionImage(mFrames[mCurrentFrame].commandBuffer, fbTex.colorImage, fbTex.colorLayout,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        if (mFbTextureId == mCurrentFrameBuffer) {
+            LogStubOnce("SelectTextureFb do proprio alvo (feedback, resultado indefinido)");
+        }
+    }
+    if (!EnsurePassOpen(mCurrentFrameBuffer)) {
+        return;
+    }
+    uint32_t targetSamples = 1;
+    VkFormat targetFormat = mSwapchainFormat;
+    if (mCurrentFrameBuffer > 0 && mCurrentFrameBuffer < (int)mFrameBuffers.size()) {
+        targetSamples = mFrameBuffers[mCurrentFrameBuffer].samples;
+        targetFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    }
     PipelineKey key{ mCurrentShader, mCurrentDepthTest != 0, mCurrentDepthMask != 0, mCurrentZmodeDecal != 0,
-                     mUseAlpha };
+                     mUseAlpha, targetSamples, targetFormat };
     VkPipeline pipeline = GetOrCreatePipeline(key);
     if (pipeline == VK_NULL_HANDLE) {
         return;
@@ -2009,14 +2839,22 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     VkDescriptorImageInfo imageInfos[6]{};
     VkWriteDescriptorSet writes[6]{};
     for (uint32_t i = 0; i < 6; i++) {
-        const TextureVulkan* texture = &mDummyTexture;
-        auto it = mTextures.find(mCurrentTextureIds[i]);
-        if (it != mTextures.end() && it->second.view != VK_NULL_HANDLE) {
-            texture = &it->second;
+        if (i == 0 && mFbTextureId > 0 && mFbTextureId < (int)mFrameBuffers.size() &&
+            mFrameBuffers[mFbTextureId].colorView != VK_NULL_HANDLE) {
+            imageInfos[i].sampler =
+                mFbTextureSampler != VK_NULL_HANDLE ? mFbTextureSampler : mLinearClampSampler;
+            imageInfos[i].imageView = mFrameBuffers[mFbTextureId].colorView;
+            imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            const TextureVulkan* texture = &mDummyTexture;
+            auto it = mTextures.find(mCurrentTextureIds[i]);
+            if (it != mTextures.end() && it->second.view != VK_NULL_HANDLE) {
+                texture = &it->second;
+            }
+            imageInfos[i].sampler = texture->sampler != VK_NULL_HANDLE ? texture->sampler : mDummyTexture.sampler;
+            imageInfos[i].imageView = texture->view;
+            imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
-        imageInfos[i].sampler = texture->sampler != VK_NULL_HANDLE ? texture->sampler : mDummyTexture.sampler;
-        imageInfos[i].imageView = texture->view;
-        imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = descriptorSet;
         writes[i].dstBinding = i;
@@ -2035,11 +2873,14 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
 
     float vx, vy, vw, vh;
     TransformRect(mViewport[0], mViewport[1], mViewport[2], mViewport[3], vx, vy, vw, vh);
+    if (vw <= 0.0f || vh <= 0.0f) {
+        return; // viewport degenerado: Vulkan exige width/height > 0
+    }
     VkViewport viewport{};
     viewport.x = vx;
     viewport.y = vy;
-    viewport.width = std::max(vw, 1.0f);
-    viewport.height = std::max(vh, 1.0f);
+    viewport.width = vw;
+    viewport.height = vh;
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
     vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -2047,13 +2888,18 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     float sx, sy, sw, sh;
     TransformRect(mScissor[0], mScissor[1], mScissor[2], mScissor[3], sx, sy, sw, sh);
     // Scissor do Vulkan não aceita offset negativo nem extrapolar o alvo.
-    int32_t scissorX = std::clamp((int32_t)std::floor(sx), 0, (int32_t)mSwapchainExtent.width);
-    int32_t scissorY = std::clamp((int32_t)std::floor(sy), 0, (int32_t)mSwapchainExtent.height);
-    int32_t scissorW = std::clamp((int32_t)std::ceil(sw), 0, (int32_t)mSwapchainExtent.width - scissorX);
-    int32_t scissorH = std::clamp((int32_t)std::ceil(sh), 0, (int32_t)mSwapchainExtent.height - scissorY);
+    uint32_t targetW = 0, targetH = 0;
+    TargetExtent(mCurrentFrameBuffer, targetW, targetH);
+    int32_t scissorX = std::clamp((int32_t)std::floor(sx), 0, (int32_t)targetW);
+    int32_t scissorY = std::clamp((int32_t)std::floor(sy), 0, (int32_t)targetH);
+    int32_t scissorW = std::clamp((int32_t)std::ceil(sw), 0, (int32_t)targetW - scissorX);
+    int32_t scissorH = std::clamp((int32_t)std::ceil(sh), 0, (int32_t)targetH - scissorY);
+    if (scissorW <= 0 || scissorH <= 0) {
+        return; // scissor vazio/fora da tela: nada a desenhar
+    }
     VkRect2D scissor{};
     scissor.offset = { scissorX, scissorY };
-    scissor.extent = { (uint32_t)std::max(scissorW, 1), (uint32_t)std::max(scissorH, 1) };
+    scissor.extent = { (uint32_t)scissorW, (uint32_t)scissorH };
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
     if (key.decal) {
@@ -2067,9 +2913,7 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
             mode = context->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0);
 #endif
         }
-        float targetHeight = (mCurrentFrameBuffer > 0 && mCurrentFrameBuffer < (int)mFrameBuffers.size())
-                                 ? (float)mFrameBuffers[mCurrentFrameBuffer].height
-                                 : (float)mSwapchainExtent.height;
+        float targetHeight = (float)targetH;
         if (mode == 1) {
             ssdb = -targetHeight / 120.0f;
         } else if (mode == 2) {
@@ -2082,6 +2926,14 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     push.frameCount = (int32_t)mFrameCount;
     push.noiseScale = mCurrentNoiseScale;
     for (int i = 0; i < 2; i++) {
+        if (i == 0 && mFbTextureId > 0 && mFbTextureId < (int)mFrameBuffers.size()) {
+            uint32_t fbTexW = 0, fbTexH = 0;
+            TargetExtent(mFbTextureId, fbTexW, fbTexH);
+            push.textureWidth[i] = (int32_t)fbTexW;
+            push.textureHeight[i] = (int32_t)fbTexH;
+            push.textureFiltering[i] = FILTER_THREE_POINT; // sampler linear (nome invertido, como no GL)
+            continue;
+        }
         auto it = mTextures.find(mCurrentTextureIds[i]);
         if (it != mTextures.end()) {
             push.textureWidth[i] = (int32_t)it->second.width;
@@ -2096,7 +2948,7 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     vkCmdPushConstants(cmd, mPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
 
     vkCmdDraw(cmd, (uint32_t)(buf_vbo_num_tris * 3), 1, 0, 0);
-    mDrewGameThisFrame = true;
+    mPassJustCleared = false;
 }
 
 void GfxRenderingAPIVulkan::Init() {
@@ -2115,7 +2967,8 @@ void GfxRenderingAPIVulkan::OnResize() {
 
 void GfxRenderingAPIVulkan::StartFrame() {
     mFrameActive = false;
-    mDrewGameThisFrame = false;
+    mRecording = false;
+    mOpenPassFb = -1;
     mFrameCount++;
     if (!IsInitialized()) {
         return;
@@ -2139,14 +2992,47 @@ void GfxRenderingAPIVulkan::StartFrame() {
         mVsyncEnabled = vsync;
         mSwapchainDirty = true; // present mode muda com a swapchain
     }
-    if (mSwapchainDirty || mSwapchain == VK_NULL_HANDLE) {
-        if (!RecreateSwapchain()) {
-            return; // sem tamanho/surface ainda: pula o frame, tenta no próximo
+    // Refresh pode mudar com o modo de tela (60 <-> 90/120 Hz) e o alvo de
+    // FPS com as configuracoes: se o present mode ideal mudou, recriar.
+    // A consulta de refresh (JNI no Android) e espaçada; a de FPS e barata.
+    if (mFrameCount % 120 == 0) {
+        uint32_t refresh = QueryRefreshRate();
+        if (refresh != mRefreshRate) {
+            mRefreshRate = refresh;
+            mSwapchainDirty = true;
         }
+    }
+    int targetFps = QueryTargetFps();
+    if (targetFps != mLastTargetFps) {
+        mLastTargetFps = targetFps;
+        if (!mSwapchainDirty && mSwapchain != VK_NULL_HANDLE && mSurface != VK_NULL_HANDLE) {
+            uint32_t modeCount = 0;
+            vkGetPhysicalDeviceSurfacePresentModesKHR(mPhysicalDevice, mSurface, &modeCount, nullptr);
+            std::vector<VkPresentModeKHR> modes(modeCount);
+            vkGetPhysicalDeviceSurfacePresentModesKHR(mPhysicalDevice, mSurface, &modeCount, modes.data());
+            if (!modes.empty() && ChoosePresentMode(modes, mVsyncEnabled) != mPresentMode) {
+                mSwapchainDirty = true;
+            }
+        }
+    }
+    if (mSwapchainDirty || mSwapchain == VK_NULL_HANDLE) {
+        if (mFrameCount < mNextSwapchainRetryFrame) {
+            return; // fase 5: backoff após falha dura (sem log/retentativa todo frame)
+        }
+        if (!RecreateSwapchain()) {
+            if (mSurfaceValid && !mSwapchainExtentZero) {
+                mNextSwapchainRetryFrame = mFrameCount + 30;
+            }
+            return; // sem tamanho/surface ainda: pula o frame, tenta de novo
+        }
+        mNextSwapchainRetryFrame = 0;
     }
 
     FrameSync& frame = mFrames[mCurrentFrame];
-    vkWaitForFences(mDevice, 1, &frame.inFlight, VK_TRUE, UINT64_MAX);
+    if (vkWaitForFences(mDevice, 1, &frame.inFlight, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkWaitForFences falhou (device perdido?); frame pulado.");
+        return;
+    }
     // Slot livre: descriptor sets e ring buffer do uso anterior já podem
     // ser reciclados; objetos aposentados antigos também.
     if (frame.descriptorPool != VK_NULL_HANDLE) {
@@ -2181,8 +3067,17 @@ void GfxRenderingAPIVulkan::StartFrame() {
     }
 
     // Se outra frame em voo ainda usa esta imagem, esperar a fence dela.
-    if (mImagesInFlight[mCurrentImage] != VK_NULL_HANDLE) {
-        vkWaitForFences(mDevice, 1, &mImagesInFlight[mCurrentImage], VK_TRUE, UINT64_MAX);
+    if (mImagesInFlight[mCurrentImage] != VK_NULL_HANDLE &&
+        vkWaitForFences(mDevice, 1, &mImagesInFlight[mCurrentImage], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        // Imagem ja adquirida (semaforo vai sinalizar): abortar consumindo o
+        // semaforo, senao ele fica sinalizado para o proximo acquire.
+        SPDLOG_ERROR("[Vulkan beta] vkWaitForFences(imagem) falhou; frame pulado.");
+        mSwapchainDirty = true;
+        vkResetFences(mDevice, 1, &frame.inFlight);
+        mFrameActive = true;
+        mAcquireConsumed = false;
+        AbortCurrentFrame(true);
+        return;
     }
     mImagesInFlight[mCurrentImage] = frame.inFlight;
 
@@ -2193,38 +3088,24 @@ void GfxRenderingAPIVulkan::StartFrame() {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     if (vkBeginCommandBuffer(frame.commandBuffer, &beginInfo) != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkBeginCommandBuffer falhou.");
-        // Fence já foi resetada: sinalizar com submit vazio para o próximo
-        // StartFrame não esperar para sempre.
-        VkSubmitInfo empty{};
-        empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        vkQueueSubmit(mGraphicsQueue, 1, &empty, frame.inFlight);
         mSwapchainDirty = true;
+        mFrameActive = true;
+        mAcquireConsumed = false;
+        AbortCurrentFrame(true);
         return;
     }
 
-    VkClearValue clears[2]{};
-    clears[0].color = { { 0.02f, 0.05f, 0.03f, 1.0f } }; // verde bem escuro
-    clears[1].depthStencil = { 1.0f, 0 };
-    VkRenderPassBeginInfo passInfo{};
-    passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    passInfo.renderPass = mRenderPass;
-    passInfo.framebuffer = mSwapchainFramebuffers[mCurrentImage];
-    passInfo.renderArea.offset = { 0, 0 };
-    passInfo.renderArea.extent = mSwapchainExtent;
-    passInfo.clearValueCount = 2;
-    passInfo.pClearValues = clears;
-    vkCmdBeginRenderPass(frame.commandBuffer, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
-
-    VkViewport viewport{};
-    viewport.width = (float)mSwapchainExtent.width;
-    viewport.height = (float)mSwapchainExtent.height;
-    viewport.maxDepth = 1.0f;
-    vkCmdSetViewport(frame.commandBuffer, 0, 1, &viewport);
-    VkRect2D scissor{};
-    scissor.extent = mSwapchainExtent;
-    vkCmdSetScissor(frame.commandBuffer, 0, 1, &scissor);
-
+    // Fase 4: nenhum passe abre aqui. O jogo desenha no framebuffer
+    // interno (ou direto na tela a 100% sem MSAA/pos-filtro, como no GL);
+    // EnsurePassOpen abre o passe do alvo na primeira escrita, e o ImGui
+    // apresenta o framebuffer + menus por cima na swapchain.
     mFrameActive = true;
+    mRecording = true;
+    mOpenPassFb = -1;
+    mPassJustCleared = false;
+    mSwapchainTouched = false;
+    mSwapchainContentValid = false;
+    mAcquireConsumed = false;
 }
 
 void GfxRenderingAPIVulkan::EndFrame() {
@@ -2235,40 +3116,53 @@ void GfxRenderingAPIVulkan::FinishRender() {
     if (!mFrameActive || !IsInitialized()) {
         return;
     }
-    mFrameActive = false;
     FrameSync& frame = mFrames[mCurrentFrame];
 
-    vkCmdEndRenderPass(frame.commandBuffer);
-    if (vkEndCommandBuffer(frame.commandBuffer) != VK_SUCCESS) {
+    if (!mSwapchainTouched) {
+        // Nada escreveu na tela neste frame (ex.: so framebuffer interno
+        // sem apresentacao): abrir o passe da tela com clear para nao
+        // apresentar conteudo indefinido.
+        EnsurePassOpen(0);
+    }
+    EndOpenPass();
+    // Transicao explicita para present (o passe termina em
+    // COLOR_ATTACHMENT_OPTIMAL para permitir blit/readback no meio).
+    if (mRecording && mCurrentImage < mSwapchainLayouts.size()) {
+        TransitionImage(frame.commandBuffer, mSwapchainImages[mCurrentImage],
+                        mSwapchainLayouts[mCurrentImage], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (!mRecording || vkEndCommandBuffer(frame.commandBuffer) != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkEndCommandBuffer falhou.");
-        VkSubmitInfo empty{};
-        empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        vkQueueSubmit(mGraphicsQueue, 1, &empty, frame.inFlight);
         mSwapchainDirty = true;
-        mCurrentFrame = (mCurrentFrame + 1) % kFramesInFlight;
+        AbortCurrentFrame(true);
         return;
     }
+    mRecording = false;
+    mFrameActive = false;
 
     VkSemaphore waitSemaphores[] = { frame.imageAvailable };
     VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
     VkSemaphore signalSemaphores[] = { mRenderFinished[mCurrentImage] };
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = waitSemaphores;
-    submit.pWaitDstStageMask = waitStages;
+    if (!mAcquireConsumed) {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = waitSemaphores;
+        submit.pWaitDstStageMask = waitStages;
+    }
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &frame.commandBuffer;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = signalSemaphores;
     VkResult result = vkQueueSubmit(mGraphicsQueue, 1, &submit, frame.inFlight);
     if (result != VK_SUCCESS) {
+        // Submit que falhou nao consumiu o semaforo de acquire nem sinalizou
+        // renderFinished/fence: abortar consumindo/apresentando a imagem.
         SPDLOG_ERROR("[Vulkan beta] vkQueueSubmit falhou (VkResult {}).", (int)result);
-        VkSubmitInfo empty{};
-        empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        vkQueueSubmit(mGraphicsQueue, 1, &empty, frame.inFlight);
         mSwapchainDirty = true;
-        mCurrentFrame = (mCurrentFrame + 1) % kFramesInFlight;
+        mFrameActive = true; // AbortCurrentFrame fecha o estado do frame
+        AbortCurrentFrame(true);
         return;
     }
 
@@ -2291,6 +3185,8 @@ void GfxRenderingAPIVulkan::FinishRender() {
     } else if (result != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkQueuePresentKHR falhou (VkResult {}).", (int)result);
         mSwapchainDirty = true;
+    } else {
+        mLastPresentedImage = mCurrentImage;
     }
 
     mFrameSerial++;
@@ -2300,26 +3196,512 @@ void GfxRenderingAPIVulkan::FinishRender() {
     mCurrentFrame = (mCurrentFrame + 1) % kFramesInFlight;
 }
 
+// ---------------------------------------------------------------------------
+// Fase 4: framebuffer interno, MSAA/resolve, apresentacao
+// ---------------------------------------------------------------------------
+
+namespace {
+
+VkImageAspectFlags DepthAspect(VkFormat depthFormat) {
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return aspect;
+}
+
+void LayoutStageAccess(VkImageLayout layout, bool isSource, VkPipelineStageFlags& stage,
+                       VkAccessFlags& access) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            access = VK_ACCESS_SHADER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+            // Origem: o semaforo de acquire ja sincronizou; destino: present
+            // nao e estagio de pipeline.
+            stage = isSource ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            access = 0;
+            break;
+        default: // UNDEFINED e outros: descarta conteudo
+            stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            access = 0;
+            break;
+    }
+}
+
+} // namespace
+
+void GfxRenderingAPIVulkan::TransitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout& layout,
+                                            VkImageLayout newLayout, VkImageAspectFlags aspect) {
+    if (image == VK_NULL_HANDLE || layout == newLayout) {
+        layout = newLayout;
+        return;
+    }
+    VkPipelineStageFlags srcStage, dstStage;
+    VkAccessFlags srcAccess, dstAccess;
+    LayoutStageAccess(layout, true, srcStage, srcAccess);
+    LayoutStageAccess(newLayout, false, dstStage, dstAccess);
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = layout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange.aspectMask = aspect;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstAccessMask = dstAccess;
+    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    layout = newLayout;
+}
+
+void GfxRenderingAPIVulkan::RetireFramebufferImages(FramebufferVulkan& fb) {
+    if (fb.colorImage == VK_NULL_HANDLE && fb.msaaImage == VK_NULL_HANDLE && fb.depthImage == VK_NULL_HANDLE &&
+        fb.framebuffer == VK_NULL_HANDLE && fb.postFramebuffer == VK_NULL_HANDLE &&
+        fb.imguiDescriptor == VK_NULL_HANDLE) {
+        fb.imagesValid = false;
+        return;
+    }
+    // Frames em voo podem estar usando as imagens/descriptor antigos
+    // (resize, troca de resolucao interna/MSAA): aposentar, nao destruir.
+    Retired retired;
+    retired.serial = mFrameSerial;
+    if (fb.colorImage != VK_NULL_HANDLE) {
+        retired.images.push_back({ fb.colorImage, fb.colorMemory });
+    }
+    if (fb.msaaImage != VK_NULL_HANDLE) {
+        retired.images.push_back({ fb.msaaImage, fb.msaaMemory });
+    }
+    if (fb.depthImage != VK_NULL_HANDLE) {
+        retired.images.push_back({ fb.depthImage, fb.depthMemory });
+    }
+    for (VkImageView view : { fb.colorView, fb.msaaView, fb.depthView }) {
+        if (view != VK_NULL_HANDLE) {
+            retired.views.push_back(view);
+        }
+    }
+    for (VkFramebuffer framebuffer : { fb.framebuffer, fb.postFramebuffer }) {
+        if (framebuffer != VK_NULL_HANDLE) {
+            retired.framebuffers.push_back(framebuffer);
+        }
+    }
+    retired.imguiDescriptor = fb.imguiDescriptor;
+    mRetired.push_back(std::move(retired));
+    fb.colorImage = fb.msaaImage = fb.depthImage = VK_NULL_HANDLE;
+    fb.colorMemory = fb.msaaMemory = fb.depthMemory = VK_NULL_HANDLE;
+    fb.colorView = fb.msaaView = fb.depthView = VK_NULL_HANDLE;
+    fb.framebuffer = fb.postFramebuffer = VK_NULL_HANDLE;
+    fb.imguiDescriptor = VK_NULL_HANDLE;
+    fb.imguiDescriptorView = VK_NULL_HANDLE;
+    fb.colorLayout = fb.msaaLayout = fb.depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    fb.allocWidth = fb.allocHeight = 0;
+    fb.imagesValid = false;
+}
+
+void GfxRenderingAPIVulkan::DestroyFramebufferImagesNow(FramebufferVulkan& fb) {
+    if (mDevice == VK_NULL_HANDLE) {
+        return;
+    }
+    for (VkFramebuffer framebuffer : { fb.framebuffer, fb.postFramebuffer }) {
+        if (framebuffer != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(mDevice, framebuffer, nullptr);
+        }
+    }
+    for (VkImageView view : { fb.colorView, fb.msaaView, fb.depthView }) {
+        if (view != VK_NULL_HANDLE) {
+            vkDestroyImageView(mDevice, view, nullptr);
+        }
+    }
+    const std::pair<VkImage, VkDeviceMemory> images[] = { { fb.colorImage, fb.colorMemory },
+                                                          { fb.msaaImage, fb.msaaMemory },
+                                                          { fb.depthImage, fb.depthMemory } };
+    for (auto& [image, memory] : images) {
+        if (image != VK_NULL_HANDLE) {
+            vkDestroyImage(mDevice, image, nullptr);
+        }
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, memory, nullptr);
+        }
+    }
+    fb.colorImage = fb.msaaImage = fb.depthImage = VK_NULL_HANDLE;
+    fb.colorMemory = fb.msaaMemory = fb.depthMemory = VK_NULL_HANDLE;
+    fb.colorView = fb.msaaView = fb.depthView = VK_NULL_HANDLE;
+    fb.framebuffer = fb.postFramebuffer = VK_NULL_HANDLE;
+    fb.allocWidth = fb.allocHeight = 0;
+    fb.imagesValid = false;
+}
+
+bool GfxRenderingAPIVulkan::EnsureFramebufferImages(int fbId) {
+    if (fbId <= 0 || fbId >= (int)mFrameBuffers.size() || !IsInitialized()) {
+        return false;
+    }
+    FramebufferVulkan& fb = mFrameBuffers[fbId];
+    if (fb.imagesValid) {
+        return true;
+    }
+    if (fb.createFailed) {
+        return false;
+    }
+    // Resolucao interna real: imagem exatamente no tamanho que o
+    // interpreter pediu (50-200% via mCurDimensions), limitada pelo device.
+    uint32_t maxDim = std::min(mDeviceProps.limits.maxImageDimension2D,
+                               std::min(mDeviceProps.limits.maxFramebufferWidth,
+                                        mDeviceProps.limits.maxFramebufferHeight));
+    uint32_t width = std::clamp(fb.width, 1u, maxDim);
+    uint32_t height = std::clamp(fb.height, 1u, maxDim);
+    if (width != fb.width || height != fb.height) {
+        SPDLOG_WARN("[Vulkan beta] Framebuffer {} limitado de {}x{} para {}x{} (limite do device).", fbId,
+                    fb.width, fb.height, width, height);
+    }
+    fb.allocWidth = width;
+    fb.allocHeight = height;
+    uint32_t samples = std::min(fb.msaaLevel, mMaxSamples);
+    while (samples > 1 && (samples & (samples - 1)) != 0) {
+        samples--; // 3 -> 2, 5-7 -> 4 (sample count precisa ser potencia de 2)
+    }
+    if (samples != fb.msaaLevel) {
+        SPDLOG_WARN("[Vulkan beta] MSAA {}x pedido, device suporta ate {}x; usando {}x.", fb.msaaLevel,
+                    mMaxSamples, samples);
+    }
+    fb.samples = samples;
+
+    // Cor amostravel/resolvida: apresentacao (ImGui), SelectTextureFb,
+    // pos-filtro, copy e readback leem daqui.
+    if (!CreateImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       fb.colorImage, fb.colorMemory, fb.colorView)) {
+        SPDLOG_ERROR("[Vulkan beta] Falha ao criar imagem de cor do framebuffer {} ({}x{}).", fbId, width,
+                     height);
+        fb.createFailed = true;
+        return false;
+    }
+    fb.colorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (samples > 1 &&
+        !CreateImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM, samples, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                       fb.msaaImage, fb.msaaMemory, fb.msaaView)) {
+        SPDLOG_ERROR("[Vulkan beta] Falha ao criar imagem MSAA {}x do framebuffer {}.", samples, fbId);
+        DestroyFramebufferImagesNow(fb);
+        fb.createFailed = true;
+        return false;
+    }
+    fb.msaaLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (fb.hasDepthBuffer &&
+        !CreateImage2D(width, height, mDepthFormat, samples,
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       fb.depthImage, fb.depthMemory, fb.depthView)) {
+        SPDLOG_ERROR("[Vulkan beta] Falha ao criar depth do framebuffer {}.", fbId);
+        DestroyFramebufferImagesNow(fb);
+        fb.createFailed = true;
+        return false;
+    }
+    fb.depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    // Framebuffer do pos-filtro (so cor). O do jogo (cor+depth[+resolve])
+    // nasce no EnsurePassOpen, quando o depth existe com certeza.
+    VkRenderPass postPass = GetOrCreatePostRenderPass();
+    if (postPass != VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo postInfo{};
+        postInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        postInfo.renderPass = postPass;
+        postInfo.attachmentCount = 1;
+        postInfo.pAttachments = &fb.colorView;
+        postInfo.width = width;
+        postInfo.height = height;
+        postInfo.layers = 1;
+        if (vkCreateFramebuffer(mDevice, &postInfo, nullptr, &fb.postFramebuffer) != VK_SUCCESS) {
+            fb.postFramebuffer = VK_NULL_HANDLE; // pos-filtro cai para blit
+        }
+    }
+    fb.imagesValid = true;
+    return true;
+}
+
+void GfxRenderingAPIVulkan::EndOpenPass() {
+    if (mOpenPassFb >= 0 && mRecording) {
+        vkCmdEndRenderPass(mFrames[mCurrentFrame].commandBuffer);
+    }
+    mOpenPassFb = -1;
+    mPassJustCleared = false;
+}
+
+bool GfxRenderingAPIVulkan::EnsurePassOpen(int fbId) {
+    if (!mFrameActive || !mRecording || !IsInitialized()) {
+        return false;
+    }
+    if (mOpenPassFb == fbId) {
+        return true;
+    }
+    EndOpenPass();
+    VkCommandBuffer cmd = mFrames[mCurrentFrame].commandBuffer;
+    uint32_t targetW = 0, targetH = 0;
+    TargetExtent(fbId, targetW, targetH);
+    if (targetW == 0 || targetH == 0) {
+        return false;
+    }
+
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkClearValue clears[2]{};
+    clears[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } }; // preto, como o clear do GL
+    clears[1].depthStencil = { 1.0f, 0 };
+
+    if (fbId == 0) {
+        if (mSwapchainFramebuffers.empty() || mCurrentImage >= mSwapchainFramebuffers.size()) {
+            return false;
+        }
+        bool clear = !mSwapchainContentValid;
+        if (!clear) {
+            TransitionImage(cmd, mSwapchainImages[mCurrentImage], mSwapchainLayouts[mCurrentImage],
+                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        TransitionImage(cmd, mDepthImages[mCurrentImage], mDepthLayouts[mCurrentImage],
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, DepthAspect(mDepthFormat));
+        pass = clear ? mRenderPass : mRenderPassSwapchainLoad;
+        framebuffer = mSwapchainFramebuffers[mCurrentImage];
+        mPassJustCleared = clear;
+        mSwapchainTouched = true;
+        mSwapchainContentValid = true;
+        mSwapchainLayouts[mCurrentImage] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        mDepthLayouts[mCurrentImage] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    } else {
+        if (!EnsureFramebufferImages(fbId)) {
+            return false;
+        }
+        FramebufferVulkan& fb = mFrameBuffers[fbId];
+        if (fb.depthImage == VK_NULL_HANDLE) {
+            // Alvo sem depth declarado (ex.: resolvido) sendo desenhado:
+            // criar depth agora para o passe do jogo ser compativel.
+            if (!CreateImage2D(fb.allocWidth, fb.allocHeight, mDepthFormat, fb.samples,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                               fb.depthImage, fb.depthMemory, fb.depthView)) {
+                SPDLOG_ERROR("[Vulkan beta] Falha ao criar depth sob demanda do framebuffer {}.", fbId);
+                return false;
+            }
+            fb.depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            fb.hasDepthBuffer = true;
+        }
+        if (fb.framebuffer == VK_NULL_HANDLE) {
+            VkRenderPass fbPass = GetOrCreateFbRenderPass(fb.samples);
+            if (fbPass == VK_NULL_HANDLE) {
+                return false;
+            }
+            VkImageView attachments[3] = { fb.samples > 1 ? fb.msaaView : fb.colorView, fb.depthView,
+                                           fb.colorView };
+            VkFramebufferCreateInfo fbInfo{};
+            fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbInfo.renderPass = fbPass;
+            fbInfo.attachmentCount = fb.samples > 1 ? 3 : 2;
+            fbInfo.pAttachments = attachments;
+            fbInfo.width = fb.allocWidth;
+            fbInfo.height = fb.allocHeight;
+            fbInfo.layers = 1;
+            if (vkCreateFramebuffer(mDevice, &fbInfo, nullptr, &fb.framebuffer) != VK_SUCCESS) {
+                SPDLOG_ERROR("[Vulkan beta] vkCreateFramebuffer(framebuffer {}) falhou.", fbId);
+                return false;
+            }
+        }
+        if (fb.samples > 1) {
+            TransitionImage(cmd, fb.msaaImage, fb.msaaLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        TransitionImage(cmd, fb.colorImage, fb.colorLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+        TransitionImage(cmd, fb.depthImage, fb.depthLayout,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, DepthAspect(mDepthFormat));
+        pass = GetOrCreateFbRenderPass(fb.samples);
+        framebuffer = fb.framebuffer;
+        mPassJustCleared = false;
+    }
+    if (pass == VK_NULL_HANDLE || framebuffer == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    VkRenderPassBeginInfo passInfo{};
+    passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    passInfo.renderPass = pass;
+    passInfo.framebuffer = framebuffer;
+    passInfo.renderArea.offset = { 0, 0 };
+    passInfo.renderArea.extent = { targetW, targetH };
+    passInfo.clearValueCount = 2;
+    passInfo.pClearValues = clears;
+    vkCmdBeginRenderPass(cmd, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport viewport{};
+    viewport.width = (float)targetW;
+    viewport.height = (float)targetH;
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    VkRect2D scissor{};
+    scissor.extent = { targetW, targetH };
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    mOpenPassFb = fbId;
+    return true;
+}
+
+bool GfxRenderingAPIVulkan::BlitColor(int dstFb, int srcFb, int srcX0, int srcY0, int srcX1, int srcY1,
+                                      int dstX0, int dstY0, int dstX1, int dstY1) {
+    if (!mFrameActive || !mRecording || !IsInitialized()) {
+        return false;
+    }
+    EndOpenPass();
+    VkCommandBuffer cmd = mFrames[mCurrentFrame].commandBuffer;
+
+    VkImage srcImage = VK_NULL_HANDLE, dstImage = VK_NULL_HANDLE;
+    VkImageLayout* srcLayout = nullptr;
+    VkImageLayout* dstLayout = nullptr;
+    uint32_t srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+    if (srcFb == 0) {
+        if (mSwapchainImages.empty() || !(mSwapchainUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            LogStubOnce("blit a partir da tela sem TRANSFER_SRC na swapchain");
+            return false;
+        }
+        srcImage = mSwapchainImages[mCurrentImage];
+        srcLayout = &mSwapchainLayouts[mCurrentImage];
+        srcW = mSwapchainExtent.width;
+        srcH = mSwapchainExtent.height;
+    } else {
+        if (!EnsureFramebufferImages(srcFb)) {
+            return false;
+        }
+        FramebufferVulkan& src = mFrameBuffers[srcFb];
+        srcImage = src.colorImage; // MSAA ja resolvido no fim do passe
+        srcLayout = &src.colorLayout;
+        TargetExtent(srcFb, srcW, srcH);
+    }
+    if (dstFb == 0) {
+        if (mSwapchainImages.empty() || !(mSwapchainUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            LogStubOnce("blit para a tela sem TRANSFER_DST na swapchain");
+            return false;
+        }
+        dstImage = mSwapchainImages[mCurrentImage];
+        dstLayout = &mSwapchainLayouts[mCurrentImage];
+        dstW = mSwapchainExtent.width;
+        dstH = mSwapchainExtent.height;
+    } else {
+        if (!EnsureFramebufferImages(dstFb)) {
+            return false;
+        }
+        FramebufferVulkan& dst = mFrameBuffers[dstFb];
+        if (dst.samples > 1) {
+            // Blit nao escreve em imagem multisample; o resolve do passe
+            // sobrescreveria. Alvos de copy/resolve sao sempre 1 sample.
+            LogStubOnce("blit para framebuffer MSAA");
+            return false;
+        }
+        dstImage = dst.colorImage;
+        dstLayout = &dst.colorLayout;
+        TargetExtent(dstFb, dstW, dstH);
+    }
+    if (srcImage == dstImage) {
+        return false;
+    }
+    // Retangulos em pixels origem-superior (semantica Metal; o invertY do
+    // GL e artefato de armazenamento dele). Normalizar e limitar ao alvo.
+    auto normalize = [](int& a0, int& a1, uint32_t extent) {
+        if (a1 < a0) {
+            std::swap(a0, a1);
+        }
+        a0 = std::clamp(a0, 0, (int)extent);
+        a1 = std::clamp(a1, 0, (int)extent);
+    };
+    normalize(srcX0, srcX1, srcW);
+    normalize(srcY0, srcY1, srcH);
+    normalize(dstX0, dstX1, dstW);
+    normalize(dstY0, dstY1, dstH);
+    if (srcX1 <= srcX0 || srcY1 <= srcY0 || dstX1 <= dstX0 || dstY1 <= dstY0) {
+        return false;
+    }
+
+    TransitionImage(cmd, srcImage, *srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+    TransitionImage(cmd, dstImage, *dstLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageBlit region{};
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = 1;
+    region.srcOffsets[0] = { srcX0, srcY0, 0 };
+    region.srcOffsets[1] = { srcX1, srcY1, 1 };
+    region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.dstSubresource.layerCount = 1;
+    region.dstOffsets[0] = { dstX0, dstY0, 0 };
+    region.dstOffsets[1] = { dstX1, dstY1, 1 };
+    vkCmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    if (dstFb == 0) {
+        mSwapchainTouched = true;
+        mSwapchainContentValid = true;
+    }
+    mPassJustCleared = false;
+    return true;
+}
+
 int GfxRenderingAPIVulkan::CreateFramebuffer() {
+    if (mFrameBuffers.empty()) {
+        mFrameBuffers.emplace_back(); // id 0 = tela
+    }
     mFrameBuffers.emplace_back();
     return (int)mFrameBuffers.size() - 1;
 }
 
 void GfxRenderingAPIVulkan::UpdateFramebufferParameters(int fb_id, uint32_t width, uint32_t height,
-                                                        uint32_t msaa_level, bool opengl_invertY, bool,
-                                                        bool has_depth_buffer, bool) {
+                                                        uint32_t msaa_level, bool opengl_invertY,
+                                                        bool render_target, bool has_depth_buffer,
+                                                        bool can_extract_depth) {
     if (fb_id < 0 || fb_id >= (int)mFrameBuffers.size()) {
         return;
     }
-    // Fase 3: só registra dimensões (usadas para escalar o desenho direto
-    // na swapchain). Imagem própria/MSAA = fase 4. Chamado todo frame:
-    // precisa ser barato.
+    // Chamado todo frame: barato quando nada muda. Mudanca de tamanho
+    // (resolucao interna/janela), MSAA ou depth aposenta as imagens
+    // antigas (frames em voo podem usa-las) e recria sob demanda.
     FramebufferVulkan& fb = mFrameBuffers[fb_id];
-    fb.width = width > 0 ? width : 1;
-    fb.height = height > 0 ? height : 1;
+    width = std::max(width, 1u);
+    height = std::max(height, 1u);
+    msaa_level = std::max(msaa_level, 1u);
+    // hasDepthBuffer fora da comparacao: depth nasce sob demanda no
+    // EnsurePassOpen e nunca precisa sumir; inclui-lo aqui aposentaria as
+    // imagens a cada frame no framebuffer resolvido (has_depth=false).
+    bool changed = fb.width != width || fb.height != height || fb.msaaLevel != msaa_level;
+    if (changed && fb_id > 0 && fb.imagesValid) {
+        if (mOpenPassFb == fb_id) {
+            EndOpenPass();
+        }
+        RetireFramebufferImages(fb);
+        fb.createFailed = false;
+    }
+    fb.width = width;
+    fb.height = height;
     fb.msaaLevel = msaa_level;
     fb.invertY = opengl_invertY;
-    fb.hasDepthBuffer = has_depth_buffer;
+    fb.renderTarget = render_target;
+    fb.canExtractDepth = can_extract_depth;
+    if (fb_id > 0) {
+        // Depth so cresce: se ja existe imagem de depth (criada sob
+        // demanda), nao fingir que sumiu.
+        fb.hasDepthBuffer = has_depth_buffer || fb.depthImage != VK_NULL_HANDLE;
+    } else {
+        fb.hasDepthBuffer = has_depth_buffer;
+    }
 }
 
 void GfxRenderingAPIVulkan::StartDrawToFramebuffer(int fbId, float noiseScale) {
@@ -2330,29 +3712,22 @@ void GfxRenderingAPIVulkan::StartDrawToFramebuffer(int fbId, float noiseScale) {
     if (noiseScale != 0.0f) {
         mCurrentNoiseScale = 1.0f / noiseScale;
     }
-    // Fase 3: qualquer framebuffer desenha direto na swapchain (render pass
-    // aberto no StartFrame), escalado em TransformRect. Framebuffer de
-    // verdade (imagem própria + ImGui::Image) é a fase 4.
-}
-
-void GfxRenderingAPIVulkan::CopyFramebuffer(int, int, int, int, int, int, int, int, int, int) {
-    LogStubOnce("CopyFramebuffer (fase 4)");
+    // Fase 4: o passe do alvo abre sob demanda na primeira escrita
+    // (DrawTriangles/ClearFramebuffer), como o bind do GL/Metal.
 }
 
 void GfxRenderingAPIVulkan::ClearFramebuffer(bool color, bool depth) {
-    if (!mFrameActive || (!color && !depth)) {
+    if (!color && !depth) {
         return;
     }
-    if (color && mCurrentFrameBuffer == 0 && mDrewGameThisFrame) {
-        // O interpreter limpa a tela antes de apresentar o framebuffer do
-        // jogo via ImGui; como na fase 3 o jogo já foi desenhado direto na
-        // swapchain, limpar apagaria o jogo. Na fase 4 (FB de verdade)
-        // este clear volta a ser honrado.
-        color = false;
-        if (!depth) {
-            return;
-        }
+    if (!EnsurePassOpen(mCurrentFrameBuffer)) {
+        return;
     }
+    if (color && depth && mPassJustCleared) {
+        return; // loadOp CLEAR ja limpou cor (preto) e depth neste passe
+    }
+    uint32_t targetW = 0, targetH = 0;
+    TargetExtent(mCurrentFrameBuffer, targetW, targetH);
     VkClearAttachment clears[2]{};
     uint32_t count = 0;
     if (color) {
@@ -2362,57 +3737,698 @@ void GfxRenderingAPIVulkan::ClearFramebuffer(bool color, bool depth) {
         count++;
     }
     if (depth) {
-        clears[count].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        if (mDepthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
-            clears[count].aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-        }
+        clears[count].aspectMask = DepthAspect(mDepthFormat);
         clears[count].clearValue.depthStencil = { 1.0f, 0 };
         count++;
     }
     VkClearRect rect{};
     rect.rect.offset = { 0, 0 };
-    rect.rect.extent = mSwapchainExtent;
+    rect.rect.extent = { targetW, targetH };
     rect.baseArrayLayer = 0;
     rect.layerCount = 1;
     vkCmdClearAttachments(mFrames[mCurrentFrame].commandBuffer, count, clears, 1, &rect);
+    mPassJustCleared = false;
 }
 
-void GfxRenderingAPIVulkan::ReadFramebufferToCPU(int, uint32_t width, uint32_t height, uint16_t* rgba16Buf) {
-    LogStubOnce("ReadFramebufferToCPU (fase 4)");
-    if (rgba16Buf != nullptr) {
-        for (uint32_t i = 0; i < width * height; i++) {
-            rgba16Buf[i] = 0;
+void GfxRenderingAPIVulkan::ResolveMSAAColorBuffer(int fbIdTarget, int fbIdSrc) {
+    // O MSAA ja foi resolvido para a imagem amostravel no fim do passe do
+    // jogo (resolve attachment, como o Metal); aqui e o blit dela para o
+    // alvo (framebuffer resolvido ou a tela), NEAREST como o
+    // glBlitFramebuffer do GL.
+    if (fbIdSrc <= 0 || fbIdSrc >= (int)mFrameBuffers.size()) {
+        return;
+    }
+    uint32_t srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+    TargetExtent(fbIdSrc, srcW, srcH);
+    TargetExtent(fbIdTarget, dstW, dstH);
+    if (!BlitColor(fbIdTarget, fbIdSrc, 0, 0, (int)srcW, (int)srcH, 0, 0, (int)dstW, (int)dstH)) {
+        LogStubOnce("ResolveMSAAColorBuffer sem blit disponivel");
+    }
+}
+
+void* GfxRenderingAPIVulkan::GetFramebufferTextureId(int fbId) {
+    // Apresentacao do jogo (fase 4): descriptor do ImGui para a imagem do
+    // framebuffer; a Gui desenha com ImGui::Image (letterbox/esticar/
+    // pixel-perfect dela, igual ao OpenGL) e menus/controles por cima.
+    if (fbId <= 0 || fbId >= (int)mFrameBuffers.size() || !mImGuiInitialized) {
+        return nullptr; // tela direta ou sem ImGui: Gui pula a imagem
+    }
+    if (!EnsureFramebufferImages(fbId)) {
+        return nullptr;
+    }
+    FramebufferVulkan& fb = mFrameBuffers[fbId];
+    if (mFrameActive && mRecording && fb.colorLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        EndOpenPass();
+        TransitionImage(mFrames[mCurrentFrame].commandBuffer, fb.colorImage, fb.colorLayout,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (fb.imguiDescriptor == VK_NULL_HANDLE || fb.imguiDescriptorView != fb.colorView) {
+        if (fb.imguiDescriptor != VK_NULL_HANDLE) {
+            Retired retired;
+            retired.serial = mFrameSerial;
+            retired.imguiDescriptor = fb.imguiDescriptor;
+            mRetired.push_back(std::move(retired));
+        }
+        fb.imguiDescriptor = ImGui_ImplVulkan_AddTexture(
+            mLinearClampSampler != VK_NULL_HANDLE ? mLinearClampSampler : mDummyTexture.sampler, fb.colorView,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        fb.imguiDescriptorView = fb.colorView;
+    }
+    return (void*)fb.imguiDescriptor;
+}
+
+void GfxRenderingAPIVulkan::SelectTextureFb(int fbId) {
+    if (fbId <= 0 || fbId >= (int)mFrameBuffers.size()) {
+        mFbTextureId = -1;
+        SelectTexture(0, 0);
+        return;
+    }
+    // Framebuffer como textura do slot 0 (efeitos que leem a tela). A
+    // transicao para SHADER_READ_ONLY acontece no DrawTriangles, fora de
+    // passe; o sampler padrao e linear+clamp (GL_LINEAR do clrbuf).
+    mFbTextureId = fbId;
+    mCurrentTextureIds[0] = 0;
+    mCurrentTile = 0;
+    if (mFbTextureSampler == VK_NULL_HANDLE) {
+        mFbTextureSampler = mLinearClampSampler;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fase 4: copy, readbacks sincronos e pos-filtro
+// ---------------------------------------------------------------------------
+
+void GfxRenderingAPIVulkan::CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, int srcY0, int srcX1,
+                                            int srcY1, int dstX0, int dstY0, int dstX1, int dstY1) {
+    if (!mFrameActive) {
+        return; // background/sem imagem adquirida: nada a copiar neste frame
+    }
+    if (fbDstId < 0 || fbDstId >= (int)mFrameBuffers.size() || fbSrcId < 0 ||
+        fbSrcId >= (int)mFrameBuffers.size()) {
+        return;
+    }
+    // Blit NEAREST com escala, como o glBlitFramebuffer do GL. Coordenadas
+    // origem-superior (semantica Metal; invertY e artefato do GL).
+    if (!BlitColor(fbDstId, fbSrcId, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1)) {
+        LogStubOnce("CopyFramebuffer sem blit disponivel (transfer nao suportado?)");
+    }
+}
+
+bool GfxRenderingAPIVulkan::SubmitCurrentSegmentAndWait() {
+    if (!mFrameActive || !mRecording) {
+        return true; // readback entre frames: submit proprio entra na fila
+    }
+    EndOpenPass();
+    FrameSync& frame = mFrames[mCurrentFrame];
+    if (vkEndCommandBuffer(frame.commandBuffer) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkEndCommandBuffer(segmento readback) falhou.");
+        mRecording = false;
+        mSwapchainDirty = true;
+        return false;
+    }
+    mRecording = false;
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    if (!mAcquireConsumed) {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &frame.imageAvailable;
+        submit.pWaitDstStageMask = &waitStage;
+    }
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &frame.commandBuffer;
+    // Sem sinalizar renderFinished: o present continua no FinishRender.
+    if (vkQueueSubmit(mGraphicsQueue, 1, &submit, frame.inFlight) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkQueueSubmit(segmento readback) falhou.");
+        mSwapchainDirty = true;
+        return false;
+    }
+    mAcquireConsumed = true;
+    // Espera sincrona, como o glReadPixels: o jogo pede o resultado agora.
+    vkWaitForFences(mDevice, 1, &frame.inFlight, VK_TRUE, UINT64_MAX);
+    vkResetFences(mDevice, 1, &frame.inFlight);
+    // Volta a gravar no mesmo command buffer (pool de descriptors e ring
+    // de vertices continuam de onde pararam; o submit final apresenta).
+    vkResetCommandBuffer(frame.commandBuffer, 0);
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(frame.commandBuffer, &beginInfo) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkBeginCommandBuffer(após readback) falhou.");
+        mSwapchainDirty = true;
+        return false;
+    }
+    mRecording = true;
+    mOpenPassFb = -1;
+    return true;
+}
+
+bool GfxRenderingAPIVulkan::EnsureReadbackBuffer(VkDeviceSize size) {
+    if (mReadbackBuffer != VK_NULL_HANDLE && mReadbackSize >= size) {
+        return true;
+    }
+    if (mReadbackBuffer != VK_NULL_HANDLE) {
+        // Readbacks anteriores ja esperaram a GPU: seguro destruir.
+        vkDestroyBuffer(mDevice, mReadbackBuffer, nullptr);
+        vkFreeMemory(mDevice, mReadbackMemory, nullptr);
+        mReadbackBuffer = VK_NULL_HANDLE;
+        mReadbackMemory = VK_NULL_HANDLE;
+        mReadbackMapped = nullptr;
+        mReadbackSize = 0;
+    }
+    if (!CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      mReadbackBuffer, mReadbackMemory, &mReadbackMapped) &&
+        !CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                      mReadbackBuffer, mReadbackMemory, &mReadbackMapped)) {
+        SPDLOG_ERROR("[Vulkan beta] Falha ao criar staging de readback ({} bytes).", (uint64_t)size);
+        return false;
+    }
+    mReadbackSize = size;
+    return true;
+}
+
+const uint8_t* GfxRenderingAPIVulkan::ReadbackImage(VkImage image, VkImageLayout layout,
+                                                    VkImageAspectFlags aspect, int x, int y, uint32_t width,
+                                                    uint32_t height, uint32_t bytesPerPixel) {
+    if (!IsInitialized() || image == VK_NULL_HANDLE || width == 0 || height == 0) {
+        return nullptr;
+    }
+    if (!SubmitCurrentSegmentAndWait()) {
+        return nullptr;
+    }
+    VkDeviceSize size = (VkDeviceSize)width * height * bytesPerPixel;
+    if (!EnsureReadbackBuffer(size)) {
+        return nullptr;
+    }
+    VkCommandBufferAllocateInfo cmdAlloc{};
+    cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdAlloc.commandPool = mCommandPool;
+    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAlloc.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(mDevice, &cmdAlloc, &cmd) != VK_SUCCESS) {
+        return nullptr;
+    }
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    VkImageLayout current = layout;
+    TransitionImage(cmd, image, current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect);
+    VkBufferImageCopy region{};
+    region.imageSubresource.aspectMask = aspect;
+    region.imageSubresource.layerCount = 1;
+    region.imageOffset = { x, y, 0 };
+    region.imageExtent = { width, height, 1 };
+    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mReadbackBuffer, 1, &region);
+    TransitionImage(cmd, image, current, layout, aspect); // volta ao layout rastreado
+    vkEndCommandBuffer(cmd);
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(mDevice, &fenceInfo, nullptr, &fence);
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    VkResult result = vkQueueSubmit(mGraphicsQueue, 1, &submit, fence);
+    if (result == VK_SUCCESS) {
+        vkWaitForFences(mDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    if (fence != VK_NULL_HANDLE) {
+        vkDestroyFence(mDevice, fence, nullptr);
+    }
+    vkFreeCommandBuffers(mDevice, mCommandPool, 1, &cmd);
+    if (result != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] Readback falhou (VkResult {}).", (int)result);
+        return nullptr;
+    }
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = mReadbackMemory;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    vkInvalidateMappedMemoryRanges(mDevice, 1, &range);
+    return static_cast<const uint8_t*>(mReadbackMapped);
+}
+
+void GfxRenderingAPIVulkan::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height,
+                                                 uint16_t* rgba16Buf) {
+    if (rgba16Buf == nullptr || width == 0 || height == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < width * height; i++) {
+        rgba16Buf[i] = 0; // honesto em qualquer falha abaixo
+    }
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t extentW = 0, extentH = 0;
+    bool bgra = false;
+    if (fbId == 0) {
+        if (!mFrameActive || mSwapchainImages.empty() ||
+            !(mSwapchainUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            // Depois do present a imagem e do compositor; nao da para ler.
+            // O jogo pede readback de framebuffer proprio (fb > 0).
+            LogStubOnce("ReadFramebufferToCPU da tela apos o present");
+            return;
+        }
+        image = mSwapchainImages[mCurrentImage];
+        layout = mSwapchainLayouts[mCurrentImage];
+        extentW = mSwapchainExtent.width;
+        extentH = mSwapchainExtent.height;
+        bgra = mSwapchainFormat == VK_FORMAT_B8G8R8A8_UNORM || mSwapchainFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    } else {
+        if (fbId < 0 || fbId >= (int)mFrameBuffers.size() || !EnsureFramebufferImages(fbId)) {
+            LogStubOnce("ReadFramebufferToCPU de framebuffer invalido");
+            return;
+        }
+        FramebufferVulkan& fb = mFrameBuffers[fbId];
+        image = fb.colorImage; // MSAA ja resolvido no fim do passe
+        layout = fb.colorLayout;
+        TargetExtent(fbId, extentW, extentH);
+    }
+    // Como o glReadPixels(0,0,w,h) do GL: canto superior-esquerdo, sem
+    // escala, linhas de cima para baixo (ordem do framebuffer do N64).
+    uint32_t copyW = std::min(width, extentW);
+    uint32_t copyH = std::min(height, extentH);
+    const uint8_t* data = ReadbackImage(image, layout, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, copyW, copyH, 4);
+    if (data == nullptr) {
+        LogStubOnce("ReadFramebufferToCPU falhou");
+        return;
+    }
+    auto to5 = [](uint8_t c) { return (uint16_t)(((uint32_t)c * 31 + 127) / 255); };
+    for (uint32_t row = 0; row < copyH; row++) {
+        for (uint32_t col = 0; col < copyW; col++) {
+            const uint8_t* px = data + ((size_t)row * copyW + col) * 4;
+            uint8_t r = bgra ? px[2] : px[0];
+            uint8_t g = px[1];
+            uint8_t b = bgra ? px[0] : px[2];
+            uint8_t a = px[3];
+            // RGBA 5/5/5/1, mesmo empacotamento do GL_UNSIGNED_SHORT_5_5_5_1.
+            rgba16Buf[row * width + col] =
+                (uint16_t)((to5(r) << 11) | (to5(g) << 6) | (to5(b) << 1) | (a >= 128 ? 1 : 0));
         }
     }
 }
 
-void GfxRenderingAPIVulkan::ResolveMSAAColorBuffer(int, int) {
-    // Fase 4 (MSAA). Sem MSAA nesta fase, nada a resolver.
-}
-
 std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
-GfxRenderingAPIVulkan::GetPixelDepth(int, const std::set<std::pair<float, float>>& coordinates) {
-    LogStubOnce("GetPixelDepth (fase 4)");
-    // O chamador acessa o resultado sem checar: devolver uma entrada para
-    // cada coordenada pedida (0 = longe), nunca mapa vazio.
+GfxRenderingAPIVulkan::GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) {
+    // Escala Metal/DX11 (depth * 65532); a do GL ((depth24>>18)<<2) e
+    // incompativel com o uso no jogo (zBuf*4 comparado a ~16352) e no
+    // GLES o readback nem existe (valor nao inicializado). Longe = 65532.
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> result;
     for (const auto& coord : coordinates) {
-        result[coord] = 0;
+        result[coord] = 65532;
+    }
+    if (coordinates.empty() || !IsInitialized()) {
+        return result;
+    }
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t extentW = 0, extentH = 0;
+    if (fb_id == 0) {
+        uint32_t index = mFrameActive ? mCurrentImage : mLastPresentedImage;
+        if (index >= mDepthImages.size() || mDepthImages[index] == VK_NULL_HANDLE) {
+            return result;
+        }
+        depthImage = mDepthImages[index];
+        layout = mDepthLayouts[index];
+        extentW = mSwapchainExtent.width;
+        extentH = mSwapchainExtent.height;
+    } else {
+        if (fb_id < 0 || fb_id >= (int)mFrameBuffers.size() || !EnsureFramebufferImages(fb_id)) {
+            return result;
+        }
+        FramebufferVulkan& fb = mFrameBuffers[fb_id];
+        if (fb.samples > 1) {
+            // Sem depth resolve em Vulkan 1.0 (VK_KHR_depth_stencil_resolve
+            // e extensao): com MSAA, glow/lens-flare assume longe. No GLES
+            // atual o valor e nao inicializado, entao nao e regressao.
+            LogStubOnce("GetPixelDepth com MSAA (sem depth resolve em Vulkan 1.0)");
+            return result;
+        }
+        if (fb.depthImage == VK_NULL_HANDLE) {
+            return result;
+        }
+        depthImage = fb.depthImage;
+        layout = fb.depthLayout;
+        TargetExtent(fb_id, extentW, extentH);
+    }
+    if (extentW == 0 || extentH == 0 || !SubmitCurrentSegmentAndWait()) {
+        return result;
+    }
+    VkDeviceSize stride = 8; // alinhamento folgado por coordenada
+    if (!EnsureReadbackBuffer(stride * coordinates.size())) {
+        return result;
+    }
+    VkCommandBufferAllocateInfo cmdAlloc{};
+    cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdAlloc.commandPool = mCommandPool;
+    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAlloc.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(mDevice, &cmdAlloc, &cmd) != VK_SUCCESS) {
+        return result;
+    }
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    VkImageLayout current = layout;
+    TransitionImage(cmd, depthImage, current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, DepthAspect(mDepthFormat));
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(coordinates.size());
+    size_t i = 0;
+    for (const auto& coord : coordinates) {
+        // Coordenada do jogo: x da esquerda, y de baixo (Metal le
+        // row = altura-1-y na imagem origem-superior).
+        int px = std::clamp((int)coord.first, 0, (int)extentW - 1);
+        int py = std::clamp((int)extentH - 1 - (int)coord.second, 0, (int)extentH - 1);
+        VkBufferImageCopy region{};
+        region.bufferOffset = stride * i;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageOffset = { px, py, 0 };
+        region.imageExtent = { 1, 1, 1 };
+        regions.push_back(region);
+        i++;
+    }
+    vkCmdCopyImageToBuffer(cmd, depthImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mReadbackBuffer,
+                           (uint32_t)regions.size(), regions.data());
+    TransitionImage(cmd, depthImage, current, layout, DepthAspect(mDepthFormat));
+    vkEndCommandBuffer(cmd);
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(mDevice, &fenceInfo, nullptr, &fence);
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    VkResult submitResult = vkQueueSubmit(mGraphicsQueue, 1, &submit, fence);
+    if (submitResult == VK_SUCCESS) {
+        vkWaitForFences(mDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    if (fence != VK_NULL_HANDLE) {
+        vkDestroyFence(mDevice, fence, nullptr);
+    }
+    vkFreeCommandBuffers(mDevice, mCommandPool, 1, &cmd);
+    if (submitResult != VK_SUCCESS) {
+        LogStubOnce("GetPixelDepth: copia de depth falhou");
+        return result;
+    }
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = mReadbackMemory;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    vkInvalidateMappedMemoryRanges(mDevice, 1, &range);
+    const uint8_t* data = static_cast<const uint8_t*>(mReadbackMapped);
+    i = 0;
+    for (const auto& coord : coordinates) {
+        float depth = 1.0f;
+        if (mDepthFormat == VK_FORMAT_D32_SFLOAT) {
+            std::memcpy(&depth, data + stride * i, 4);
+        } else if (mDepthFormat == VK_FORMAT_D16_UNORM) {
+            uint16_t value = 0;
+            std::memcpy(&value, data + stride * i, 2);
+            depth = value / 65535.0f;
+        } else { // D24_UNORM_S8_UINT: depth nos 24 bits baixos
+            uint32_t value = 0;
+            std::memcpy(&value, data + stride * i, 4);
+            depth = (value & 0xFFFFFFu) / 16777215.0f;
+        }
+        if (!std::isfinite(depth)) {
+            depth = 1.0f;
+        }
+        depth = std::clamp(depth, 0.0f, 1.0f);
+        result[coord] = (uint16_t)(depth * 65532.0f);
+        i++;
     }
     return result;
 }
 
-void* GfxRenderingAPIVulkan::GetFramebufferTextureId(int) {
-    // Fase 3 desenha direto na swapchain: retornar nullptr faz a Gui pular
-    // o ImGui::Image (o jogo já está na tela). Fase 4: VkDescriptorSet do
-    // framebuffer via ImGui_ImplVulkan_AddTexture.
-    return nullptr;
+bool GfxRenderingAPIVulkan::EnsurePostFilterPipeline() {
+    if (mPostPipeline != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (mPostFilterFailed || !IsInitialized() || !mDrawResourcesReady) {
+        return false;
+    }
+    // Mesmo shader do pos-filtro OpenGL (FXAA simplificado / nitidez
+    // adaptativa tipo CAS), em GLSL 450 para o glslang embutido.
+    const char* vertexSrc =
+        "#version 450\n"
+        "layout(location = 0) out vec2 vUv;\n"
+        "void main() {\n"
+        "    vec2 pos = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2)) * 2.0 - 1.0;\n"
+        "    vUv = pos * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+        "}\n";
+    const char* fragmentSrc =
+        "#version 450\n"
+        "layout(location = 0) in vec2 vUv;\n"
+        "layout(location = 0) out vec4 fragColor;\n"
+        "layout(set = 0, binding = 0) uniform sampler2D uTex;\n"
+        "layout(push_constant, std430) uniform PushConstants {\n"
+        "    vec2 uTexel;\n"
+        "    int uMode;\n"
+        "    int uPad;\n"
+        "} pc;\n"
+        "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+        "void main() {\n"
+        "    vec3 center = texture(uTex, vUv).rgb;\n"
+        "    if (pc.uMode == 2) {\n"
+        "        vec3 n = texture(uTex, vUv + vec2(0.0, pc.uTexel.y)).rgb;\n"
+        "        vec3 s = texture(uTex, vUv - vec2(0.0, pc.uTexel.y)).rgb;\n"
+        "        vec3 e = texture(uTex, vUv + vec2(pc.uTexel.x, 0.0)).rgb;\n"
+        "        vec3 w = texture(uTex, vUv - vec2(pc.uTexel.x, 0.0)).rgb;\n"
+        "        vec3 blur = (n + s + e + w) * 0.25;\n"
+        "        float amp = clamp(1.0 - abs(luma(center) - luma(blur)) * 2.0, 0.0, 1.0);\n"
+        "        fragColor = vec4(clamp(center + (center - blur) * (0.35 + 0.45 * amp), 0.0, 1.0), 1.0);\n"
+        "        return;\n"
+        "    }\n"
+        "    float lC = luma(center);\n"
+        "    vec3 n = texture(uTex, vUv + vec2(0.0, pc.uTexel.y)).rgb;\n"
+        "    vec3 s = texture(uTex, vUv - vec2(0.0, pc.uTexel.y)).rgb;\n"
+        "    vec3 e = texture(uTex, vUv + vec2(pc.uTexel.x, 0.0)).rgb;\n"
+        "    vec3 w = texture(uTex, vUv - vec2(pc.uTexel.x, 0.0)).rgb;\n"
+        "    float lN = luma(n); float lS = luma(s);\n"
+        "    float lE = luma(e); float lW = luma(w);\n"
+        "    float lMin = min(lC, min(min(lN, lS), min(lE, lW)));\n"
+        "    float lMax = max(lC, max(max(lN, lS), max(lE, lW)));\n"
+        "    if (lMax - lMin < 0.08) {\n"
+        "        fragColor = vec4(center, 1.0);\n"
+        "        return;\n"
+        "    }\n"
+        "    vec2 dir = vec2(-((lN + lS) - (lE + lW)), (lE + lW) - (lN + lS));\n"
+        "    float dirMin = min(abs(dir.x), abs(dir.y));\n"
+        "    float reduce = max((lN + lS + lE + lW) * 0.03125, 1.0 / 128.0);\n"
+        "    float rcpMin = 1.0 / (dirMin + reduce);\n"
+        "    dir = clamp(dir * rcpMin, vec2(-8.0), vec2(8.0)) * pc.uTexel;\n"
+        "    vec3 rgbA = 0.5 * (texture(uTex, vUv + dir * (1.0 / 3.0 - 0.5)).rgb +\n"
+        "                       texture(uTex, vUv + dir * (2.0 / 3.0 - 0.5)).rgb);\n"
+        "    vec3 rgbB = rgbA * 0.5 + 0.25 * (texture(uTex, vUv + dir * -0.5).rgb +\n"
+        "                                     texture(uTex, vUv + dir * 0.5).rgb);\n"
+        "    float lB = luma(rgbB);\n"
+        "    fragColor = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);\n"
+        "}\n";
+    std::vector<uint32_t> vsSpirv, fsSpirv;
+    if (!CompileGlslToSpirv(vertexSrc, EShLangVertex, vsSpirv) ||
+        !CompileGlslToSpirv(fragmentSrc, EShLangFragment, fsSpirv)) {
+        SPDLOG_ERROR("[Vulkan beta] Shader do pos-filtro nao compilou; FXAA/upscale sem efeito.");
+        mPostFilterFailed = true;
+        return false;
+    }
+    VkShaderModuleCreateInfo vsInfo{};
+    vsInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vsInfo.codeSize = vsSpirv.size() * 4;
+    vsInfo.pCode = vsSpirv.data();
+    VkShaderModuleCreateInfo fsInfo{};
+    fsInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fsInfo.codeSize = fsSpirv.size() * 4;
+    fsInfo.pCode = fsSpirv.data();
+    if (vkCreateShaderModule(mDevice, &vsInfo, nullptr, &mPostVertexModule) != VK_SUCCESS ||
+        vkCreateShaderModule(mDevice, &fsInfo, nullptr, &mPostFragmentModule) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkCreateShaderModule(pos-filtro) falhou.");
+        mPostFilterFailed = true;
+        return false;
+    }
+    VkPushConstantRange pushRange{};
+    pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pushRange.offset = 0;
+    pushRange.size = 16;
+    VkPipelineLayoutCreateInfo layoutInfo{};
+    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &mDescriptorLayout; // mesmo layout de 6 samplers
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
+    if (vkCreatePipelineLayout(mDevice, &layoutInfo, nullptr, &mPostPipelineLayout) != VK_SUCCESS) {
+        mPostFilterFailed = true;
+        return false;
+    }
+    VkRenderPass postPass = GetOrCreatePostRenderPass();
+    if (postPass == VK_NULL_HANDLE) {
+        mPostFilterFailed = true;
+        return false;
+    }
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = mPostVertexModule;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = mPostFragmentModule;
+    stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertexInput{};
+    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewportState{};
+    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewportState.viewportCount = 1;
+    viewportState.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rasterizer{};
+    rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterizer.cullMode = VK_CULL_MODE_NONE;
+    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rasterizer.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depthStencil{};
+    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    VkPipelineColorBlendAttachmentState blendAttachment{};
+    blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo colorBlend{};
+    colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    colorBlend.attachmentCount = 1;
+    colorBlend.pAttachments = &blendAttachment;
+    VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dynamicState{};
+    dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamicState.dynamicStateCount = 2;
+    dynamicState.pDynamicStates = dynamicStates;
+    VkGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &inputAssembly;
+    info.pViewportState = &viewportState;
+    info.pRasterizationState = &rasterizer;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depthStencil;
+    info.pColorBlendState = &colorBlend;
+    info.pDynamicState = &dynamicState;
+    info.layout = mPostPipelineLayout;
+    info.renderPass = postPass;
+    info.subpass = 0;
+    if (vkCreateGraphicsPipelines(mDevice, mPipelineCache, 1, &info, nullptr, &mPostPipeline) != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkCreateGraphicsPipelines(pos-filtro) falhou.");
+        mPostFilterFailed = true;
+        return false;
+    }
+    mPipelineCacheDirty = true;
+    return true;
 }
 
-void GfxRenderingAPIVulkan::SelectTextureFb(int) {
-    // Framebuffer como textura é fase 4; por ora slot 0 = dummy.
-    LogStubOnce("SelectTextureFb (fase 4)");
-    SelectTexture(0, 0);
+void GfxRenderingAPIVulkan::ApplyPostFilter(int fbIdTarget, int fbIdSource, int mode) {
+    // FXAA (1) / upscale nitido (2) na resolucao interna, mesmo passe do
+    // OpenGL. Qualquer falha cai para blit simples (imagem apresentada,
+    // filtro sem efeito) com log, nunca tela preta.
+    if (mode <= 0 || fbIdTarget <= 0 || fbIdSource <= 0 || fbIdTarget >= (int)mFrameBuffers.size() ||
+        fbIdSource >= (int)mFrameBuffers.size() || !mFrameActive || !mRecording) {
+        return;
+    }
+    if (!EnsureDrawResources() || !EnsureFramebufferImages(fbIdTarget) || !EnsureFramebufferImages(fbIdSource)) {
+        return;
+    }
+    FramebufferVulkan& dst = mFrameBuffers[fbIdTarget];
+    FramebufferVulkan& src = mFrameBuffers[fbIdSource];
+    if (!EnsurePostFilterPipeline() || dst.postFramebuffer == VK_NULL_HANDLE || dst.samples > 1) {
+        LogStubOnce("pos-filtro indisponivel; apresentando sem FXAA/upscale");
+        uint32_t srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+        TargetExtent(fbIdSource, srcW, srcH);
+        TargetExtent(fbIdTarget, dstW, dstH);
+        BlitColor(fbIdTarget, fbIdSource, 0, 0, (int)srcW, (int)srcH, 0, 0, (int)dstW, (int)dstH);
+        return;
+    }
+    EndOpenPass();
+    VkCommandBuffer cmd = mFrames[mCurrentFrame].commandBuffer;
+    TransitionImage(cmd, src.colorImage, src.colorLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+    TransitionImage(cmd, dst.colorImage, dst.colorLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+
+    FrameSync& frame = mFrames[mCurrentFrame];
+    VkDescriptorSetAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocInfo.descriptorPool = frame.descriptorPool;
+    allocInfo.descriptorSetCount = 1;
+    allocInfo.pSetLayouts = &mDescriptorLayout;
+    VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(mDevice, &allocInfo, &descriptorSet) != VK_SUCCESS) {
+        LogStubOnce("descriptor pool do frame esgotado no pos-filtro");
+        uint32_t srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+        TargetExtent(fbIdSource, srcW, srcH);
+        TargetExtent(fbIdTarget, dstW, dstH);
+        BlitColor(fbIdTarget, fbIdSource, 0, 0, (int)srcW, (int)srcH, 0, 0, (int)dstW, (int)dstH);
+        return;
+    }
+    VkDescriptorImageInfo imageInfos[6]{};
+    VkWriteDescriptorSet writes[6]{};
+    for (uint32_t i = 0; i < 6; i++) {
+        imageInfos[i].sampler = i == 0 ? mLinearClampSampler : mDummyTexture.sampler;
+        imageInfos[i].imageView = i == 0 ? src.colorView : mDummyTexture.view;
+        imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = descriptorSet;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].pImageInfo = &imageInfos[i];
+    }
+    vkUpdateDescriptorSets(mDevice, 6, writes, 0, nullptr);
+
+    VkClearValue clear{};
+    clear.color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+    VkRenderPassBeginInfo passInfo{};
+    passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    passInfo.renderPass = mRenderPassPost;
+    passInfo.framebuffer = dst.postFramebuffer;
+    passInfo.renderArea.extent = { dst.allocWidth, dst.allocHeight };
+    passInfo.clearValueCount = 1;
+    passInfo.pClearValues = &clear;
+    vkCmdBeginRenderPass(cmd, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mPostPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mPostPipelineLayout, 0, 1, &descriptorSet, 0,
+                            nullptr);
+    VkViewport viewport{};
+    viewport.width = (float)dst.allocWidth;
+    viewport.height = (float)dst.allocHeight;
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    VkRect2D scissor{};
+    scissor.extent = { dst.allocWidth, dst.allocHeight };
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    struct PostPushConstants {
+        float texelX;
+        float texelY;
+        int32_t mode;
+        int32_t pad;
+    } push{ 1.0f / (float)src.allocWidth, 1.0f / (float)src.allocHeight, mode, 0 };
+    vkCmdPushConstants(cmd, mPostPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    mPassJustCleared = false;
 }
 
 void GfxRenderingAPIVulkan::SetTextureFilter(FilteringMode mode) {
@@ -2429,6 +4445,13 @@ FilteringMode GfxRenderingAPIVulkan::GetTextureFilter() {
 }
 
 void GfxRenderingAPIVulkan::SetSrgbMode() {
+    // sRGB (fase 4): igual ao OpenGL/Metal, a conversao mora no shader
+    // (srgb_mode do template) e os alvos sao UNORM (framebuffer RGBA8,
+    // swapchain preferindo UNORM). Nada de formato *_SRGB escrevendo por
+    // cima, que lavaria a imagem com conversao dupla.
+    if (!mSrgbMode) {
+        SPDLOG_INFO("[Vulkan beta] Modo sRGB ligado (conversao no shader, alvos UNORM).");
+    }
     mSrgbMode = true;
 }
 

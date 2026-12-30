@@ -1744,6 +1744,7 @@ extern "C" void Graph_StartFrame() {
     // fechar o painel não despausa. Também aplica o volume principal
     // pendente do slider (imediato, na thread do jogo).
     Ship::Mobile::ApplyPendingMasterVolume();
+    Ship::Mobile::ApplyPendingGamepadSettings();
     Ship::Mobile::WaitWhileGearPanelPaused();
 #endif
 #ifndef __WIIU__
@@ -1884,6 +1885,12 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
     static int time;
     int fps = target_fps;
     int original_fps = 60 / R_UPDATE_RATE;
+#ifdef __ANDROID__
+    // Ocarina Mobile: velocidade real da simulação para o painel de
+    // desempenho (100% = normal; abaixo disso é slowdown). Uma chamada
+    // por frame de lógica, com a taxa original deste frame.
+    Ship::Mobile::NoteLogicFrame(original_fps);
+#endif
     auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetInstance()->GetWindow());
 
     if (target_fps == 20 || original_fps > target_fps) {

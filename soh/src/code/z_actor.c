@@ -2965,7 +2965,8 @@ s32 func_800314D4(PlayState* play, Actor* actor, Vec3f* arg2, f32 arg3) {
 // #region SOH [Enhancements] Allows us to increase the draw and update distance independently,
 // mostly a modified version of the function above and additional tweaks for some specfic actors
 s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW,
-                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling) {
+                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling,
+                                   s32 excludeGlitchActors) {
     f32 clampedProjectedW;
 
     // Check if the actor passes its original/vanilla culling requirements
@@ -3002,7 +3003,9 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
             (((projectedPos->y + actor->uncullZoneDownward) * clampedProjectedW) > -1.0f) &&
             (((projectedPos->y - actor->uncullZoneScale) * clampedProjectedW) < 1.0f)) {
 
-            if (CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0)) {
+            // Ocarina Mobile: valor ja lido uma vez por quadro por quem
+            // chama (antes era uma busca por hash de string por ator).
+            if (excludeGlitchActors) {
                 // These actors are safe to draw without impacting glitches
                 if ((actor->id == ACTOR_OBJ_BOMBIWA || actor->id == ACTOR_OBJ_HAMISHI ||
                      actor->id == ACTOR_EN_ISHI) || // Boulders (hookshot through collision)
@@ -3026,7 +3029,22 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
             }
 
             *shouldDraw = true;
-            *shouldUpdate = true;
+            // Ocarina Mobile: na zona estendida (fora do alcance original,
+            // onde no jogo original o ator nem desenhava nem atualizava),
+            // atores de cenario (ACTORCAT_PROP: arvores, arbustos, grama,
+            // pedras, placas) atualizam so 1 a cada 4 quadros de logica,
+            // escalonados pela posicao. Sao decoracao estatica: o update
+            // deles e checagem de spawn/colisor que so importa de perto
+            // (o colisor da arvore, por exemplo, so entra a menos de 600
+            // unidades, ja dentro da zona original). Desenhar continua
+            // todo quadro. NPCs, inimigos e plataformas (BG) nao entram
+            // nisso: animacao e comportamento deles seguem normais.
+            if (actor->category == ACTORCAT_PROP &&
+                (((play->gameplayFrames + (u32)fabsf(actor->world.pos.x + actor->world.pos.z)) & 3) != 0)) {
+                *shouldUpdate = false;
+            } else {
+                *shouldUpdate = true;
+            }
             return true;
         }
     }
@@ -3039,7 +3057,8 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
                                  bool* shouldUpdate) {
     return Ship_CalcShouldDrawAndUpdateEx(play, actor, projectedPos, projectedW, shouldDraw, shouldUpdate,
                                           CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
-                                          CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0));
+                                          CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0),
+                                          CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0));
 }
 
 void func_800315AC(PlayState* play, ActorContext* actorCtx) {
@@ -3056,6 +3075,7 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
     // aumentada sao centenas de atores x varias buscas x 60-120 quadros/s).
     s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
     s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
+    s32 excludeGlitchActors = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
 
     OPEN_DISPS(play->state.gfxCtx);
 
@@ -3090,7 +3110,7 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
                 if (drawDistanceMultiplier > 1 || widescreenCulling) {
                     Ship_CalcShouldDrawAndUpdateEx(play, actor, &actor->projectedPos, actor->projectedW,
                                                    &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
-                                                   widescreenCulling);
+                                                   widescreenCulling, excludeGlitchActors);
 
                     if (shipShouldUpdate) {
                         actor->flags |= ACTOR_FLAG_INSIDE_CULLING_VOLUME;

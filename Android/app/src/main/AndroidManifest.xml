@@ -10,6 +10,13 @@
     <!-- OpenGL ES 3.0 -->
     <uses-feature android:glEsVersion="0x00030000"/>
 
+    <!-- Ocarina Mobile: Vulkan e opcional (MUITO EXPERIMENTAL, OpenGL ES e o
+         padrao com fallback); required=false para nao filtrar aparelhos. -->
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x400000"
+        android:required="false" />
+
     <!-- Touchscreen support -->
     <uses-feature
         android:name="android.hardware.touchscreen"
@@ -57,6 +64,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Ocarina Mobile: preparacao/extracao em segundo plano com notificacao -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
@@ -125,6 +136,11 @@
             </intent-filter>
             -->
         </activity>
+        <!-- Ocarina Mobile: servico de preparacao dos arquivos e extracao
+             da ROM em segundo plano (tela inicial com barrinha). -->
+        <service android:name="OcarinaPrepareService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 
 </manifest>

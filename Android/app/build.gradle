@@ -1,7 +1,17 @@
 def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY');
 def buildAsApplication = !buildAsLibrary
-def androidAppVersionName = "9.2.3-android.14"
+def androidAppVersionName = "0.1.0-beta"
 def sohConfigFile = (project.findProperty('sohConfigFile') ?: "shipofharkinian.json").toString()
+// Ocarina Mobile: Vulkan MUITO EXPERIMENTAL (OpenGL ES e o padrao estavel).
+// Desligada por padrao; ligar somente quando autorizado:
+//   ./gradlew assembleDebug -PocarinaVulkan=ON
+// No GitHub Actions: workflow "Android Debug APK" > Run workflow > marcar
+// "vulkan" (o workflow passa -PocarinaVulkan=ON). Aqui isso vira
+// -DOCARINA_ENABLE_VULKAN=ON/OFF nos arguments do CMake (debug e release).
+def ocarinaVulkan = (project.findProperty('ocarinaVulkan') ?: 'OFF').toString().trim().toUpperCase()
+if (!(ocarinaVulkan in ['ON', 'OFF'])) {
+    throw new GradleException("ocarinaVulkan deve ser ON ou OFF (recebido: ${ocarinaVulkan})")
+}
 if (buildAsApplication) {
     apply plugin: 'com.android.application'
 }
@@ -22,7 +32,7 @@ android {
         }
         minSdkVersion 24
         targetSdkVersion 33
-        versionCode 16
+        versionCode 17
         versionName androidAppVersionName
     }
     signingConfigs {
@@ -43,7 +53,7 @@ android {
                     // Ocarina Mobile: o APK debug precisa do motor otimizado.
                     // Sem isto, o AGP usa CMAKE_BUILD_TYPE=Debug e libultraship/ZAPD/SDL
                     // compilam em -O0 (sem otimizacao), derrubando FPS e extracao.
-                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}"
+                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}"
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -56,7 +66,7 @@ android {
             signingConfig signingConfigs.release
             externalNativeBuild {
                 cmake {
-                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}"
+                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}"
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -196,11 +206,43 @@ tasks.register("applyLibultrashipAndroidPatch") {
         // Ocarina Mobile: mini-painel da engrenagem pausa o jogo (congela o
         // loop de frames) e o slider de volume vale na hora (CVar aplicado
         // na thread do jogo).
+        // Ocarina Mobile: pos-filtro de apresentacao FXAA / upscale nitido
+        // experimental (gSettings.PostFilter), mutuamente exclusivo com MSAA.
+        def interpreterFile = file("${libultrashipDir}/src/fast/interpreter.cpp")
+        if (!interpreterFile.text.contains("OCARINA_POST_FILTER")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-post-filter.patch"
+            }
+        }
         if (!mobileFile.text.contains("OCARINA_GEAR_PANEL")) {
             exec {
                 workingDir libultrashipDir
                 commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
                         "../patches/libultraship-ocarina-gear-panel.patch"
+            }
+        }
+        // Ocarina Mobile: controle fisico (Y=A, X=B, L3/R3=mira, D-pad=itens
+        // C, analogico direito somente camera) com migracao de config antiga
+        // e aplicacao imediata das configuracoes do controle no mini-painel.
+        // Precisa vir depois do touch-cbuttons (D-pad -> C) e do gear-panel.
+        if (!controlDeckFile.text.contains("OCARINA_GAMEPAD")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-gamepad.patch"
+            }
+        }
+        // Ocarina Mobile: velocidade real da simulacao em % no painel de
+        // desempenho (NoteLogicFrame soma o avanco de tempo de cada frame
+        // de logica; 100% = normal, abaixo disso e slowdown). Precisa
+        // vir depois do perf-stats e do gamepad (mesmos arquivos).
+        if (!mobileFile.text.contains("OCARINA_GAME_SPEED")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-game-speed.patch"
             }
         }
     }

@@ -27,6 +27,11 @@ import java.util.Locale;
  *   apresentados (SwapBuffersBegin do backend SDL, que também faz o
  *   pacing da Vulkan) e reporta a cada ~500ms via
  *   MainActivity.onFrameStatsFromNative. Não é a taxa da tela.
+ * - Velocidade do jogo em %: o lado nativo soma o avanço de tempo de
+ *   cada frame de lógica (1/20s na gameplay, 1/60s em menus) e divide
+ *   pelo tempo real — 100% é a velocidade normal, abaixo disso é
+ *   slowdown. Não deriva do FPS: com interpolação o FPS pode estar
+ *   alto e a simulação lenta, e é isso que o número revela.
  * - RAM: PSS do processo (Debug.getMemoryInfo) em MB e % da RAM total do
  *   aparelho (ActivityManager.MemoryInfo.totalMem).
  * - CPU: tempo de CPU do processo (/proc/self/stat, utime+stime) dividido
@@ -52,6 +57,7 @@ public class OcarinaPerfPanel extends TextView {
 
     private volatile float nativeFps = -1f;
     private volatile float nativeFrameMs = -1f;
+    private volatile float nativeGameSpeed = -1f;
     private volatile long nativeStatsAtMs;
 
     private boolean running;
@@ -63,6 +69,9 @@ public class OcarinaPerfPanel extends TextView {
     private double fpsSum;
     private long fpsSamples;
     private float fpsMin = Float.MAX_VALUE;
+    private double speedSum;
+    private long speedSamples;
+    private float speedMin = Float.MAX_VALUE;
 
     private final Runnable updater = new Runnable() {
         @Override
@@ -111,15 +120,24 @@ public class OcarinaPerfPanel extends TextView {
     }
 
     /** Estatísticas reais do motor, vindas do lado nativo (~2x/s). */
-    public void onNativeFrameStats(float fps, float frameMs) {
+    public void onNativeFrameStats(float fps, float frameMs,
+            float gameSpeedPercent) {
         nativeFps = fps;
         nativeFrameMs = frameMs;
+        nativeGameSpeed = gameSpeedPercent;
         nativeStatsAtMs = SystemClock.uptimeMillis();
         if (running && fps > 0f) {
             fpsSum += fps;
             fpsSamples++;
             if (fps < fpsMin) {
                 fpsMin = fps;
+            }
+            if (gameSpeedPercent >= 0f) {
+                speedSum += gameSpeedPercent;
+                speedSamples++;
+                if (gameSpeedPercent < speedMin) {
+                    speedMin = gameSpeedPercent;
+                }
             }
         }
     }
@@ -151,6 +169,12 @@ public class OcarinaPerfPanel extends TextView {
                     fpsSum / fpsSamples,
                     fpsMin == Float.MAX_VALUE ? 0f : fpsMin,
                     fpsSamples);
+            if (speedSamples > 0) {
+                summary += String.format(Locale.US,
+                        "; velocidade media %.0f%%, minima %.0f%%",
+                        speedSum / speedSamples,
+                        speedMin == Float.MAX_VALUE ? 0f : speedMin);
+            }
             OcarinaData.prefs(getContext()).edit()
                     .putString(OcarinaData.PREF_PERF_LAST_SESSION, summary)
                     .apply();
@@ -170,10 +194,16 @@ public class OcarinaPerfPanel extends TextView {
         StringBuilder sb = new StringBuilder(96);
 
         if (nativeFps > 0f && now - nativeStatsAtMs < 3000) {
-            sb.append(String.format(Locale.US, "FPS %.0f  %.1f ms",
+            sb.append(String.format(Locale.US, "FPS %.0f · %.1f ms · ",
                     nativeFps, nativeFrameMs));
+            if (nativeGameSpeed >= 0f) {
+                sb.append(String.format(Locale.US, "%.0f%%",
+                        nativeGameSpeed));
+            } else {
+                sb.append("--%");
+            }
         } else {
-            sb.append("FPS --  -- ms");
+            sb.append("FPS -- · -- ms · --%");
         }
 
         Debug.MemoryInfo memoryInfo = new Debug.MemoryInfo();

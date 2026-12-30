@@ -90,6 +90,16 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         // colateral assumido: desligar o FreeLook por outro caminho não
         // persiste entre aberturas do jogo.
         OcarinaData.setCVarInt(this, "gSettings.FreeLook.Enabled", 1);
+        // Ocarina Mobile: analógico direito do controle físico é só
+        // câmera, inclusive mirando (arco/1ª pessoa). Padrão ligado;
+        // quem desligar nas configurações do controle mantém a escolha
+        // (só gravamos se a CVar ainda não existir).
+        if (OcarinaData.getCVarInt(this, "gSettings.Controls.RightStickAim", -1) < 0) {
+            OcarinaData.setCVarInt(this, "gSettings.Controls.RightStickAim", 1);
+        }
+        // D-pad virou itens C: slots extras no D-pad (DpadEquips) não
+        // têm mais fonte no controle físico nem no touch.
+        OcarinaData.setCVarInt(this, "gEnhancements.DpadEquips", 0);
 
         Log.i("OcarinaMobile", "hasStoragePermission=" + hasStoragePermission());
 
@@ -910,6 +920,9 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     // hora e pausa do loop de frames enquanto o painel/editor está aberto.
     public native void nativeSetMasterVolume(int percent);
     public native void nativeSetGearPanelPaused(boolean paused);
+    // Configurações do controle físico aplicadas na hora no motor.
+    public native void nativeSetCVarImmediate(String cvar, double value,
+                                              boolean isFloat);
 
     public void SetFirstPersonAimingActive(boolean active) {
         mIsAiming = active;
@@ -978,13 +991,56 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         updateGamepadConnected();
     }
 
+    // Start+Select no controle físico abre/fecha o mini-painel de
+    // configurações (a engrenagem touch some com o controle conectado).
+    private boolean gamepadStartHeld;
+    private boolean gamepadSelectHeld;
+    private boolean gamepadComboFired;
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        boolean isGamepad = (event.getSource() & android.view.InputDevice.SOURCE_GAMEPAD) != 0
+                         || (event.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) != 0;
+        if (isGamepad && (keyCode == KeyEvent.KEYCODE_BUTTON_START
+                || keyCode == KeyEvent.KEYCODE_BUTTON_SELECT)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_BUTTON_START) {
+                    gamepadStartHeld = true;
+                } else {
+                    gamepadSelectHeld = true;
+                }
+                if (gamepadStartHeld && gamepadSelectHeld && !gamepadComboFired) {
+                    gamepadComboFired = true;
+                    if (touchControls != null) {
+                        touchControls.toggleGearPanelFromGamepad();
+                    }
+                }
+            } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                if (keyCode == KeyEvent.KEYCODE_BUTTON_START) {
+                    gamepadStartHeld = false;
+                } else {
+                    gamepadSelectHeld = false;
+                }
+                if (!gamepadStartHeld && !gamepadSelectHeld) {
+                    gamepadComboFired = false;
+                }
+            }
+        }
+        // Mini-painel/sub-painel aberto: D-pad/A/B navegam no painel e
+        // não vazam para o jogo (pausado pelo painel). Start+Select
+        // continua abrindo/fechando pelo combo acima.
+        if (isGamepad && touchControls != null
+                && (touchControls.isGearPanelOpen()
+                        || touchControls.isGamepadPanelOpen())
+                && keyCode != KeyEvent.KEYCODE_BUTTON_START
+                && keyCode != KeyEvent.KEYCODE_BUTTON_SELECT) {
+            if (touchControls.handleGamepadPanelKey(keyCode, event.getAction())) {
+                return true;
+            }
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            int keyCode = event.getKeyCode();
             // SDL loses controller tracking after activity transitions; catch BACK at the activity level.
-            boolean isGamepad = (event.getSource() & android.view.InputDevice.SOURCE_GAMEPAD) != 0
-                             || (event.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) != 0;
             if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT ||
                     (keyCode == KeyEvent.KEYCODE_BACK && isGamepad)) {
                 nativeGamepadBackPressed();
@@ -1057,6 +1113,16 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     }
 
     @Override
+    public void applyCVarImmediate(String cvar, double value, boolean isFloat) {
+        try {
+            nativeSetCVarImmediate(cvar, value, isFloat);
+        } catch (UnsatisfiedLinkError e) {
+            // Biblioteca ainda não carregada: o valor já foi persistido
+            // no arquivo de config e vale na abertura.
+        }
+    }
+
+    @Override
     public void setGearPanelPaused(boolean paused) {
         try {
             nativeSetGearPanelPaused(paused);
@@ -1082,12 +1148,13 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     }
 
     /**
-     * FPS/tempo de frame reais do motor, reportados pelo lado nativo a
-     * cada ~500ms (quadros apresentados contados no SwapBuffersBegin).
+     * FPS/tempo de frame reais do motor e velocidade da simulação em %
+     * (100% = normal), reportados pelo lado nativo a cada ~500ms.
      */
-    public void onFrameStatsFromNative(float fps, float frameMs) {
+    public void onFrameStatsFromNative(float fps, float frameMs,
+            float gameSpeedPercent) {
         if (perfPanel != null) {
-            perfPanel.onNativeFrameStats(fps, frameMs);
+            perfPanel.onNativeFrameStats(fps, frameMs, gameSpeedPercent);
         }
     }
 
@@ -1167,6 +1234,12 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     }
 
     public void startRumble(int lowIntensity, int highIntensity) {
+        // Vibração do controle físico pode ser desligada nas
+        // configurações do controle (launcher ou Start+Select).
+        if (!OcarinaData.prefs(this)
+                .getBoolean(OcarinaData.PREF_GAMEPAD_RUMBLE, true)) {
+            return;
+        }
         int amplitude = Math.max(lowIntensity, highIntensity);
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);

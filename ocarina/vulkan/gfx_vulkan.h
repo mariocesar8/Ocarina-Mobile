@@ -1,11 +1,19 @@
 // Ocarina Mobile — backend Vulkan (BETA) do Fast3D.
 //
-// Fase 3: shaders SPIR-V (templates prism do OpenGL convertidos para
-// GLSL 450 + glslang embutido, com cache em disco), pipelines com cache por
-// estado, texturas/descriptors e DrawTriangles com ring buffer. O jogo é
-// desenhado direto na swapchain (framebuffer do jogo/MSAA/resolve/readback
-// são a fase 4). Fases 1-2: opção beta no launcher, seleção/fallback,
-// swapchain + clear + present, ciclo de vida Android, ImGui Vulkan.
+// Fase 5: endurecimento — probe antes de escolher o backend (aparelho/driver
+// sem Vulkan cai para OpenGL ES com log, nunca tela preta), trial com janela
+// SDL + surface + swapchain reais antes de comprometer (falha = fallback
+// OpenGL ES na mesma abertura), shutdown ordenado antes de destruir a janela
+// SDL, ciclo de vida Android revisado (pausar/voltar/girar/fechar/reabrir).
+// Fase 4: framebuffer interno próprio (imagem de cor RGBA8 + depth, MSAA
+// 2x/4x com resolve attachment), apresentação do jogo via ImGui::Image
+// (letterbox/esticar da Gui, como no OpenGL), resolução interna real
+// (framebuffer no tamanho pedido pelo interpreter), CopyFramebuffer,
+// ReadFramebufferToCPU, GetPixelDepth, SelectTextureFb, pós-filtro
+// FXAA/upscale nítido, present mode conforme VSync/refresh/limitador.
+// Fases 1-3: opção beta no launcher, seleção/fallback, swapchain + present,
+// ciclo de vida Android, ImGui Vulkan, shaders SPIR-V (prism + conversor
+// GLSL 450 + glslang embutido, cache em disco), pipelines, texturas.
 // Ver PLANO-VULKAN.md. Sem compilação/teste no aparelho, nada aqui é
 // declarado funcionando.
 //
@@ -34,6 +42,17 @@ struct ImDrawData;
 
 namespace Fast {
 
+// Fase 5: probe de suporte Vulkan SEM SDL e SEM janela (pode rodar no
+// construtor do Fast3dWindow, antes de registrar o backend como disponível).
+// Cria instance com as extensões de surface da plataforma, enumera devices,
+// exige fila gráfica + VK_KHR_swapchain + formato de depth e cria um logical
+// device de verdade no candidato escolhido; depois destrói tudo. Se retornar
+// false, o backend nem é oferecido e a seleção cai para OpenGL ES com log do
+// motivo (nunca tela preta em aparelho sem Vulkan). Resultado em cache por
+// processo; só é chamado quando o launcher escolheu Vulkan (custo zero no
+// caminho OpenGL ES padrão).
+bool VulkanProbe();
+
 // Espelha o padrão do Metal (ShaderProgramMetal + cast para ShaderProgram*).
 struct ShaderProgramVulkan {
     uint64_t shaderId0 = 0;
@@ -55,14 +74,45 @@ struct ShaderProgramVulkan {
     bool failed = false; // geração/compilação falhou: draws são pulados, sem abort
 };
 
+// Framebuffer interno (fase 4). O id 0 é a tela (swapchain) e não tem
+// imagens próprias; ids > 0 têm imagem de cor amostrável (RGBA8 UNORM,
+// como o GL_RGB8 do OpenGL/Metal BGRA8Unorm), imagem MSAA + resolve nela
+// quando samples > 1, e depth no mesmo sample count. Conteúdo de cor e
+// depth é preservado entre passes/frames (loadOp LOAD), como no GL/Metal:
+// quem limpa é ClearFramebuffer explícito do interpreter.
 struct FramebufferVulkan {
-    uint32_t width = 1;
+    uint32_t width = 1;  // pedido pelo interpreter
     uint32_t height = 1;
-    uint32_t msaaLevel = 1;
-    bool invertY = false;
+    uint32_t allocWidth = 0; // tamanho real das imagens (limitado pelo device)
+    uint32_t allocHeight = 0;
+    uint32_t msaaLevel = 1; // pedido pelo interpreter
+    uint32_t samples = 1;   // efetivo (limitado pelo device)
+    bool invertY = false;   // semântica GL; aqui a imagem é sempre topo-primeiro (Metal)
     bool hasDepthBuffer = false;
-    // Fase 4: VkImage/VkImageView de cor (+MSAA), depth, VkFramebuffer.
-    // Na fase 3 todo framebuffer desenha direto na swapchain (escalado).
+    bool renderTarget = false;
+    bool canExtractDepth = false;
+
+    VkImage colorImage = VK_NULL_HANDLE; // amostrável/resolvida
+    VkDeviceMemory colorMemory = VK_NULL_HANDLE;
+    VkImageView colorView = VK_NULL_HANDLE;
+    VkImageLayout colorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage msaaImage = VK_NULL_HANDLE; // só samples > 1
+    VkDeviceMemory msaaMemory = VK_NULL_HANDLE;
+    VkImageView msaaView = VK_NULL_HANDLE;
+    VkImageLayout msaaLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkDeviceMemory depthMemory = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
+    VkImageLayout depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;     // passe do jogo (cor+depth[+resolve])
+    VkFramebuffer postFramebuffer = VK_NULL_HANDLE; // passe do pós-filtro (só cor)
+    bool imagesValid = false;
+    bool createFailed = false; // não tentar recriar a cada frame com os mesmos parâmetros
+
+    // Descriptor do ImGui (GetFramebufferTextureId), criado sob demanda;
+    // a view guardada detecta recriação da imagem (descriptor velho aposenta).
+    VkDescriptorSet imguiDescriptor = VK_NULL_HANDLE;
+    VkImageView imguiDescriptorView = VK_NULL_HANDLE;
 };
 
 struct TextureVulkan {
@@ -90,14 +140,33 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     GfxRenderingAPIVulkan() = default;
     ~GfxRenderingAPIVulkan() override;
 
+    // Fase 5 (trial): chamado pelo Fast3dWindow ANTES de comprometer com o
+    // backend Vulkan. Cria a janela SDL com SDL_WINDOW_VULKAN e o núcleo
+    // Vulkan inteiro (instance/surface/device/swapchain/render pass/sync/
+    // recursos de desenho). Se qualquer passo falhar, limpa tudo, destrói a
+    // janela e retorna false — quem chama cai para OpenGL ES na mesma
+    // abertura. Se passar, a janela fica guardada (GetWindow) para o
+    // gfx_sdl2 reusar em vez de criar outra.
+    bool VulkanTrialInit(const char* gameName, uint32_t width, uint32_t height, int32_t posX, int32_t posY);
+    SDL_Window* GetWindow() const {
+        return mWindow;
+    }
+
     // Chamado pela fiação do Gui (mesmo padrão do MetalInit), depois que a
-    // janela SDL com SDL_WINDOW_VULKAN já existe. Cria instance/surface/device,
-    // swapchain, render pass e o ImGui Vulkan. Retorna false (com log) se o
-    // aparelho não suportar Vulkan.
+    // janela SDL com SDL_WINDOW_VULKAN já existe. Com o trial da fase 5 o
+    // núcleo já está pronto e aqui só entra o ImGui Vulkan (+ event watch);
+    // sem trial, cria o núcleo também. Retorna false (com log) se falhar —
+    // nesse ponto não há fallback na mesma abertura, então a fiação volta a
+    // opção para OpenGL ES na próxima abertura.
     bool VulkanInit(SDL_Window* window);
     bool IsInitialized() const {
         return mDevice != VK_NULL_HANDLE;
     }
+
+    // Fase 5: shutdown completo chamado pelo gfx_sdl2::Destroy ANTES de
+    // SDL_DestroyWindow/SDL_Quit (surface/swapchain/device morrem com a
+    // janela ainda viva, na ordem da spec; o destrutor depois é no-op).
+    void ShutdownForWindowDestroy();
 
     // Ciclo de vida Android (chamados pela fiação em gfx_sdl2.cpp a partir
     // dos eventos SDL_APP_*): ao ir para background a surface pode morrer
@@ -147,6 +216,7 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     void ClearFramebuffer(bool color, bool depth) override;
     void ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) override;
     void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) override;
+    void ApplyPostFilter(int fbIdTarget, int fbIdSource, int mode) override;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
     void* GetFramebufferTextureId(int fbId) override;
@@ -175,14 +245,14 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
         VkDeviceSize vertexOffset = 0;
     };
 
-    // Objetos GPU aposentados (textura substituída/apagada, descriptor do
-    // ImGui): destruídos quando os frames que podem referenciá-los já
+    // Objetos GPU aposentados (textura/framebuffer substituído, descriptor
+    // do ImGui): destruídos quando os frames que podem referenciá-los já
     // terminaram (serial + kFramesInFlight <= serial corrente).
     struct Retired {
         uint64_t serial = 0;
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
+        std::vector<std::pair<VkImage, VkDeviceMemory>> images;
+        std::vector<VkImageView> views;
+        std::vector<VkFramebuffer> framebuffers;
         VkDescriptorSet imguiDescriptor = VK_NULL_HANDLE;
     };
 
@@ -192,21 +262,33 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
         bool depthMask;
         bool decal;
         bool useAlpha;
+        uint32_t samples;     // MSAA do alvo (fase 4)
+        VkFormat colorFormat; // swapchain ou RGBA8 do framebuffer interno
         bool operator<(const PipelineKey& other) const {
             if (shader != other.shader) return shader < other.shader;
             if (depthTest != other.depthTest) return depthTest < other.depthTest;
             if (depthMask != other.depthMask) return depthMask < other.depthMask;
             if (decal != other.decal) return decal < other.decal;
-            return useAlpha < other.useAlpha;
+            if (useAlpha != other.useAlpha) return useAlpha < other.useAlpha;
+            if (samples != other.samples) return samples < other.samples;
+            return colorFormat < other.colorFormat;
         }
     };
 
     void LogStubOnce(const char* what);
     bool QueryVsyncEnabled() const;
+    int QueryTargetFps() const;
+    uint32_t QueryRefreshRate() const;
     VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats) const;
     VkPresentModeKHR ChoosePresentMode(const std::vector<VkPresentModeKHR>& modes, bool vsync) const;
     bool CreateSurface();
-    bool CreateRenderPass();
+    // Núcleo sem ImGui: instance/surface/device/swapchain/render pass/sync/
+    // recursos de desenho. É o que o trial da fase 5 valida antes de
+    // comprometer; falha limpa tudo (ShutdownVulkan) e retorna false.
+    bool VulkanInitCore(SDL_Window* window);
+    bool CreateRenderPass(); // passes da swapchain (clear + load)
+    VkRenderPass GetOrCreateFbRenderPass(uint32_t samples);
+    VkRenderPass GetOrCreatePostRenderPass();
     bool CreateSwapchain();
     void DestroySwapchain();
     bool RecreateSwapchain();
@@ -220,6 +302,8 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     uint32_t FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
     bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
                       VkBuffer& buffer, VkDeviceMemory& memory, void** mapped);
+    bool CreateImage2D(uint32_t width, uint32_t height, VkFormat format, uint32_t samples,
+                       VkImageUsageFlags usage, VkImage& image, VkDeviceMemory& memory, VkImageView& view);
     VkSampler GetOrCreateSampler(bool linearFilter, uint32_t cms, uint32_t cmt);
     bool UploadTextureImage(TextureVulkan& texture, const uint8_t* rgba, uint32_t width, uint32_t height);
     void RetireTextureImage(TextureVulkan& texture);
@@ -228,14 +312,52 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     bool LoadShaderCache(uint64_t id0, uint32_t id1, std::vector<uint32_t>& vs, std::vector<uint32_t>& fs);
     void SaveShaderCache(uint64_t id0, uint32_t id1, const std::vector<uint32_t>& vs,
                          const std::vector<uint32_t>& fs);
+    void RemoveShaderCache(uint64_t id0, uint32_t id1);
+    // Frame adquirido mas nao submetido/apresentado (erro de begin/end/submit
+    // ou surface perdida no meio do frame): consome o semaforo de acquire com
+    // um submit vazio e, se pedido, apresenta a imagem. Sem isto o semaforo
+    // fica sinalizado e o proximo acquire com ele e invalido.
+    void AbortCurrentFrame(bool presentImage);
     void LoadPipelineCache();
     void SavePipelineCache();
     VkPipeline GetOrCreatePipeline(const PipelineKey& key);
     // Converte retângulo em coordenadas do alvo lógico (origem inferior,
-    // estilo GL, como o interpreter entrega) para a swapchain (origem
-    // superior), escalando o framebuffer lógico para caber com letterbox.
+    // estilo GL, como o interpreter entrega) para o alvo Vulkan (origem
+    // superior). Framebuffer interno: 1:1 no tamanho dele (resolução
+    // interna real; letterbox/esticar é da Gui ao apresentar). Tela (fb 0):
+    // escala das dimensões da janela para a swapchain.
     void TransformRect(int x, int y, int width, int height, float& outX, float& outY, float& outW,
                        float& outH) const;
+    void TargetExtent(int fbId, uint32_t& width, uint32_t& height) const;
+
+    // Fase 4: framebuffers, passes preguiçosos por alvo, blits e readbacks.
+    // Um único command buffer por frame; o render pass do alvo corrente só
+    // abre quando algo desenha/limpa nele, e fecha antes de qualquer
+    // barreira/blit/readback (barreira fora de render pass, como manda a
+    // spec). Layouts são rastreados por imagem e só mudam quando a
+    // barreira é gravada num command buffer que será submetido.
+    bool EnsureFramebufferImages(int fbId);
+    void RetireFramebufferImages(FramebufferVulkan& fb);
+    void DestroyFramebufferImagesNow(FramebufferVulkan& fb);
+    bool EnsurePassOpen(int fbId);
+    void EndOpenPass();
+    void TransitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout& layout, VkImageLayout newLayout,
+                         VkImageAspectFlags aspect);
+    // Blit de cor entre alvos (fb>0 amostrável/resolvido ou fb 0 swapchain),
+    // retângulos em pixels de origem superior. Fecha o passe aberto.
+    bool BlitColor(int dstFb, int srcFb, int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0,
+                   int dstX1, int dstY1);
+    // Submete o segmento gravado até aqui e espera (readback síncrono no
+    // meio do frame, como o glReadPixels do GL), depois volta a gravar no
+    // mesmo command buffer. Sem frame ativo, não faz nada.
+    bool SubmitCurrentSegmentAndWait();
+    // Copia uma região de imagem para staging legível pela CPU e devolve o
+    // ponteiro mapeado (válido até o próximo readback). Layout final da
+    // imagem = layout inicial (transição de ida e volta no mesmo submit).
+    const uint8_t* ReadbackImage(VkImage image, VkImageLayout layout, VkImageAspectFlags aspect, int x, int y,
+                                 uint32_t width, uint32_t height, uint32_t bytesPerPixel);
+    bool EnsureReadbackBuffer(VkDeviceSize size);
+    bool EnsurePostFilterPipeline();
 
     SDL_Window* mWindow = nullptr;
     VkInstance mInstance = VK_NULL_HANDLE;
@@ -247,29 +369,48 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     VkPhysicalDeviceProperties mDeviceProps{};
     VkPhysicalDeviceMemoryProperties mMemoryProps{};
     bool mMirrorClampSupported = false;
+    uint32_t mMaxSamples = 1; // color+depth framebuffer sample counts do device
 
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkFormat mSwapchainFormat = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags mSwapchainUsage = 0; // transfer so se a surface suportar
     VkFormat mDepthFormat = VK_FORMAT_UNDEFINED;
     VkExtent2D mSwapchainExtent = { 0, 0 };
     std::vector<VkImage> mSwapchainImages;
     std::vector<VkImageView> mSwapchainViews;
-    std::vector<VkImage> mDepthImages; // um por imagem da swapchain
+    std::vector<VkImageLayout> mSwapchainLayouts; // por imagem
+    std::vector<VkImage> mDepthImages;            // um por imagem da swapchain
     std::vector<VkDeviceMemory> mDepthMemories;
     std::vector<VkImageView> mDepthViews;
+    std::vector<VkImageLayout> mDepthLayouts;
     std::vector<VkFramebuffer> mSwapchainFramebuffers;
     std::vector<VkSemaphore> mRenderFinished; // um por imagem
     std::vector<VkFence> mImagesInFlight;     // fence do slot usando a imagem (ou null)
-    VkRenderPass mRenderPass = VK_NULL_HANDLE;
+    VkRenderPass mRenderPass = VK_NULL_HANDLE;           // swapchain, clear (ImGui nasce aqui)
+    VkRenderPass mRenderPassSwapchainLoad = VK_NULL_HANDLE; // swapchain, load (reentrada)
+    std::map<uint32_t, VkRenderPass> mFbRenderPasses;    // por sample count
+    VkRenderPass mRenderPassPost = VK_NULL_HANDLE;       // pós-filtro (só cor)
     VkCommandPool mCommandPool = VK_NULL_HANDLE;
     FrameSync mFrames[kFramesInFlight];
     uint32_t mCurrentFrame = 0;
     uint32_t mCurrentImage = 0;
-    bool mFrameActive = false;   // command buffer gravando com render pass aberto
+    uint32_t mLastPresentedImage = 0;
+    bool mFrameActive = false;   // imagem adquirida, ainda não apresentada/abortada
+    bool mRecording = false;     // command buffer do frame em gravação
+    int mOpenPassFb = -1;        // passe aberto no command buffer (-1 nenhum, 0 tela)
+    bool mPassJustCleared = false; // passe da tela aberto com loadOp CLEAR
+    bool mSwapchainTouched = false; // algo escreveu na swapchain neste frame
+    bool mSwapchainContentValid = false; // reentrada deve ser load, não clear
+    bool mAcquireConsumed = false; // semáforo de acquire já esperado por um submit
     bool mSwapchainDirty = true; // recriar no próximo StartFrame
+    bool mSwapchainExtentZero = false; // última falha foi extent 0 transitório (não é erro do device)
+    uint32_t mNextSwapchainRetryFrame = 0; // backoff após falha dura (evita log/retentativa todo frame)
     bool mSurfaceValid = false;
     bool mInBackground = false;
     bool mVsyncEnabled = true; // último present mode aplicado
+    VkPresentModeKHR mPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t mRefreshRate = 60; // cache; relido na recriação da swapchain
+    int mLastTargetFps = -1;    // para detectar mudança de alvo sem consultar a surface todo frame
     uint32_t mMinImageCount = 2;
     uint64_t mFrameSerial = 0; // frames apresentados (para aposentadoria)
     uint32_t mFrameCount = 0;  // uniform frame_count do shader
@@ -296,16 +437,29 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     uint32_t mNextTextureId = 1; // 0 é sentinela no nível superior
     uint32_t mCurrentTextureIds[6] = {}; // slots 0..5; 0 = dummy
     int mCurrentTile = 0;
+    int mFbTextureId = -1; // SelectTextureFb: framebuffer amostrado no slot 0
+    VkSampler mFbTextureSampler = VK_NULL_HANDLE;
     TextureVulkan mDummyTexture;
     std::map<uint32_t, VkSampler> mSamplerCache; // chave: linear|cms|cmt|filterMode
+    VkSampler mLinearClampSampler = VK_NULL_HANDLE; // apresentação/pós-filtro (sempre linear)
     std::vector<Retired> mRetired;
     bool mUseAlpha = false;
     float mCurrentNoiseScale = 0.0f;
     // Viewport/scissor pendentes (coordenadas lógicas do interpreter).
     int mViewport[4] = { 0, 0, 0, 0 };
     int mScissor[4] = { 0, 0, 0, 0 };
-    bool mDrewGameThisFrame = false; // desenho direto: não limpar cor depois
-    std::string mCacheDir;           // resolvido sob demanda; vazio = sem cache
+    std::string mCacheDir; // resolvido sob demanda; vazio = sem cache
+
+    // Fase 4: pós-filtro e staging de readback.
+    VkPipelineLayout mPostPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline mPostPipeline = VK_NULL_HANDLE;
+    VkShaderModule mPostVertexModule = VK_NULL_HANDLE;
+    VkShaderModule mPostFragmentModule = VK_NULL_HANDLE;
+    bool mPostFilterFailed = false;
+    VkBuffer mReadbackBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory mReadbackMemory = VK_NULL_HANDLE;
+    VkDeviceSize mReadbackSize = 0;
+    void* mReadbackMapped = nullptr;
 
     std::vector<FramebufferVulkan> mFrameBuffers;
     int mCurrentFrameBuffer = 0;

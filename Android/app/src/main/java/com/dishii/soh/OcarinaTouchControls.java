@@ -15,14 +15,17 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -42,8 +45,10 @@ import java.util.Map;
  *
  *   Espada  = BUTTON_B (1)          Ação    = BUTTON_A (0), só o "A" (brilho dourado se há ação)
  *   Mira Z  = AXIS_LT (-4)          Escudo  = AXIS_RT (-5)
- *   Item ◀  = BUTTON_X (2)  C-left  Item ▼  = BUTTON_Y (3)   C-down
- *   Item ▶  = BUTTON_RB (10) C-right Ocarina = BUTTON_GUIDE (5) C-up
+ *   Item ◀  = DPAD_LEFT  C-left  Item ▼  = DPAD_DOWN   C-down
+ *   Item ▶  = DPAD_RIGHT C-right Ocarina = DPAD_UP     C-up
+ *   (D-pad = itens C, igual ao controle físico; X/Y do físico são
+ *   espada/ação, então o touch não pode injetar X/Y/RB/Guide.)
  *   Mapa    = BUTTON_LB (9) L       Pausa   = BUTTON_START (6)
  *
  * Os índices são do joystick virtual SDL (attachController); os mapeamentos
@@ -56,8 +61,13 @@ import java.util.Map;
  * Gestos:
  * - Analógico esquerdo em 3 modos (flutuante/fixo/invisível), área esquerda
  *   configurável, raio de 51dp e deadzone de 8%.
- * - Arrastar fora dos botões e fora da área do analógico = câmera livre:
- *   deltas relativos por evento via setCameraState, com
+ * - Arrastar no retângulo da câmera = câmera livre: o retângulo vai da
+ *   borda direita da área do analógico até o canto direito da tela, na
+ *   altura inteira (pedido do César: área bem grande, até a direita
+ *   completa). Dentro dele, tocar num botão aciona o botão (prioridade
+ *   dos botões); qualquer área vazia — inclusive entre/ao redor dos
+ *   botões da direita — arrasta a câmera. Deltas relativos por evento
+ *   via setCameraState, com
  *   setCameraTouchActive durante o arrastar. Vale igual mirando em 1ª
  *   pessoa. O toque de câmera NUNCA usa AXIS_RX/RY nem dispara item
  *   (setItemButtonPulse/Held): itens só saem dos botões de item.
@@ -100,6 +110,9 @@ public class OcarinaTouchControls extends FrameLayout {
 
         /** Pausa/retoma o jogo (mini-painel da engrenagem aberto/fechado). */
         void setGearPanelPaused(boolean paused);
+
+        /** CVar aplicada na hora no motor (config. do controle físico). */
+        void applyCVarImmediate(String cvar, double value, boolean isFloat);
     }
 
     // Tipos de botão.
@@ -150,34 +163,57 @@ public class OcarinaTouchControls extends FrameLayout {
 
     // Layout padrão: centros em fração da tela (landscape), tamanhos em dp.
     // Sem texto na gameplay: cada botão é só o símbolo desenhado por
-    // código (ver BtnView.onDraw). A ocarina fica EM CIMA do escudo e a
+    // código (ver BtnView.onDraw). A Navi fica EM CIMA do escudo e a
     // engrenagem tem tamanho normal de botão (46dp, igual a mapa/pausa).
+    // Reorganização (pedido do César, sem mudar o design de nenhum
+    // botão): cluster encostado na borda direita e mapa/pausa/engrenagem
+    // no canto superior direito, para sobrar o centro da tela livre
+    // para arrastar e mexer a câmera com o dedo.
     private static final Def[] DEFS = {
-            new Def("sword", "Espada", 0.905f, 0.74f, 78, KIND_BUTTON,
+            new Def("sword", "Espada", 0.925f, 0.76f, 78, KIND_BUTTON,
                     ControllerButtons.BUTTON_B, 5),
-            new Def("action", "Ação", 0.79f, 0.815f, 74, KIND_BUTTON,
+            new Def("action", "Ação", 0.815f, 0.85f, 74, KIND_BUTTON,
                     ControllerButtons.BUTTON_A, 4),
-            new Def("mira", "Mira", 0.79f, 0.60f, 58, KIND_MIRA,
+            new Def("mira", "Mira", 0.815f, 0.62f, 58, KIND_MIRA,
                     ControllerButtons.AXIS_LT, -1),
-            new Def("shield", "Escudo", 0.91f, 0.52f, 58, KIND_BUTTON,
+            new Def("shield", "Escudo", 0.93f, 0.53f, 58, KIND_BUTTON,
                     ControllerButtons.AXIS_RT, -1),
-            new Def("itemL", "Item", 0.685f, 0.68f, 52, KIND_BUTTON,
-                    ControllerButtons.BUTTON_X, -1),
-            new Def("itemD", "Item", 0.705f, 0.51f, 52, KIND_BUTTON,
-                    ControllerButtons.BUTTON_Y, -1),
-            new Def("itemR", "Item", 0.795f, 0.415f, 52, KIND_BUTTON,
-                    ControllerButtons.BUTTON_RB, -1),
-            new Def("ocarina", "Ocarina", 0.91f, 0.365f, 46, KIND_BUTTON,
-                    ControllerButtons.BUTTON_GUIDE, -1),
-            new Def("mapa", "Mapa", 0.515f, 0.085f, 46, KIND_BUTTON,
+            new Def("itemL", "Item", 0.725f, 0.70f, 52, KIND_BUTTON,
+                    ControllerButtons.BUTTON_DPAD_LEFT, -1),
+            new Def("itemD", "Item", 0.745f, 0.52f, 52, KIND_BUTTON,
+                    ControllerButtons.BUTTON_DPAD_DOWN, -1),
+            new Def("itemR", "Item", 0.83f, 0.42f, 52, KIND_BUTTON,
+                    ControllerButtons.BUTTON_DPAD_RIGHT, -1),
+            new Def("ocarina", "Navi", 0.93f, 0.375f, 46, KIND_BUTTON,
+                    ControllerButtons.BUTTON_DPAD_UP, -1),
+            new Def("mapa", "Mapa", 0.79f, 0.085f, 46, KIND_BUTTON,
                     ControllerButtons.BUTTON_LB, -1),
-            new Def("pausa", "Pausa", 0.59f, 0.085f, 46, KIND_BUTTON,
+            new Def("pausa", "Pausa", 0.86f, 0.085f, 46, KIND_BUTTON,
                     ControllerButtons.BUTTON_START, -1),
-            new Def("gear", "Configurações", 0.665f, 0.085f, 46, KIND_GEAR,
+            new Def("gear", "Configurações", 0.93f, 0.085f, 46, KIND_GEAR,
                     -1, -1),
     };
-    private static final float STICK_DEF_X = 0.13f;
-    private static final float STICK_DEF_Y = 0.72f;
+    private static final float STICK_DEF_X = 0.115f;
+    private static final float STICK_DEF_Y = 0.74f;
+
+    // Posições padrão antigas (antes da reorganização do centro livre),
+    // só para a migração em loadLayout: posição salva igual a uma destas
+    // = não personalizada. A ocarina tem dois padrões antigos (topo e
+    // sobre o escudo); o do topo é tratado à parte abaixo.
+    private static final Map<String, float[]> OLD_DEFAULTS = new HashMap<>();
+    static {
+        OLD_DEFAULTS.put("sword", new float[]{0.905f, 0.74f});
+        OLD_DEFAULTS.put("action", new float[]{0.79f, 0.815f});
+        OLD_DEFAULTS.put("mira", new float[]{0.79f, 0.60f});
+        OLD_DEFAULTS.put("shield", new float[]{0.91f, 0.52f});
+        OLD_DEFAULTS.put("itemL", new float[]{0.685f, 0.68f});
+        OLD_DEFAULTS.put("itemD", new float[]{0.705f, 0.51f});
+        OLD_DEFAULTS.put("itemR", new float[]{0.795f, 0.415f});
+        OLD_DEFAULTS.put("ocarina", new float[]{0.91f, 0.365f});
+        OLD_DEFAULTS.put("mapa", new float[]{0.515f, 0.085f});
+        OLD_DEFAULTS.put("pausa", new float[]{0.59f, 0.085f});
+        OLD_DEFAULTS.put("gear", new float[]{0.665f, 0.085f});
+    }
 
     /**
      * Botão visual: círculo de vidro com SÍMBOLO desenhado por código
@@ -195,7 +231,7 @@ public class OcarinaTouchControls extends FrameLayout {
         int iconColor = Color.WHITE;
         int accentColor = Color.rgb(232, 196, 106);
         // Cor escura do fundo do botão, para detalhes sobre o ícone
-        // claro (furos da ocarina, emblema do escudo, furo da engrenagem).
+        // claro (emblema do escudo, furo da engrenagem).
         int detailColor = Color.rgb(10, 38, 34);
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
@@ -250,7 +286,7 @@ public class OcarinaTouchControls extends FrameLayout {
                     drawCArrow(canvas, cx, cy, r, 1, 0);
                     break;
                 case "ocarina":
-                    drawOcarina(canvas, cx, cy, r);
+                    drawNavi(canvas, cx, cy, r);
                     break;
                 case "mapa":
                     drawMap(canvas, cx, cy, r);
@@ -401,63 +437,55 @@ public class OcarinaTouchControls extends FrameLayout {
         }
 
         /**
-         * Ocarinazinha pela referência do César (desenho próprio
-         * simplificado): corpo alongado em gota diagonal com a ponta
-         * para cima-direita e a base arredondada embaixo-esquerda,
-         * bocal cônico à esquerda com faixa na base e emblema
-         * triangular, 6 furos de tamanhos variados. Tudo proporcional
-         * a r, sem detalhe fino: legível em botão pequeno e em
-         * qualquer tamanho que o usuário escolher na edição.
+         * Fadinha Navi (pedido do César, 2026-12-30): circulozinho
+         * brilhante com asinhas, no lugar do desenho da ocarina — o
+         * botão serve praticamente só para chamar a Navi. Função,
+         * posição e tamanho iguais (C-cima); só o desenho muda, nos
+         * dois temas, proporcional a r e legível em botão pequeno e
+         * em qualquer tamanho da edição.
          */
-        private void drawOcarina(Canvas canvas, float cx, float cy, float r) {
-            canvas.save();
-            canvas.scale(0.92f, 0.92f, cx, cy);
-            // Corpo em gota diagonal
+        private void drawNavi(Canvas canvas, float cx, float cy, float r) {
+            // Asinhas atrás do corpinho: um par maior para cima e um
+            // par menor para baixo, como folha alongada.
+            drawWing(canvas, cx, cy, r, -1, true);
+            drawWing(canvas, cx, cy, r, 1, true);
+            drawWing(canvas, cx, cy, r, -1, false);
+            drawWing(canvas, cx, cy, r, 1, false);
+            // Halo do brilho
+            canvas.drawCircle(cx, cy, r * 0.46f, stroke(accentColor, r * 0.07f));
+            // Corpinho: circulozinho cheio
+            canvas.drawCircle(cx, cy, r * 0.34f, fill(iconColor));
+            canvas.drawCircle(cx, cy, r * 0.34f, stroke(accentColor, r * 0.06f));
+            // Brilhinho no alto do corpinho
+            canvas.drawCircle(cx - r * 0.11f, cy - r * 0.13f, r * 0.10f,
+                    fill(accentColor));
+            // Fagulhas ao redor
+            canvas.drawCircle(cx - r * 0.62f, cy + r * 0.48f, r * 0.055f,
+                    fill(accentColor));
+            canvas.drawCircle(cx + r * 0.66f, cy + r * 0.34f, r * 0.045f,
+                    fill(accentColor));
+            canvas.drawCircle(cx + r * 0.20f, cy - r * 0.68f, r * 0.05f,
+                    fill(accentColor));
+        }
+
+        /** Uma asinha da Navi: folha alongada saindo do corpinho. */
+        private void drawWing(Canvas canvas, float cx, float cy, float r,
+                              int side, boolean upper) {
+            float tipX = cx + side * r * (upper ? 0.86f : 0.72f);
+            float tipY = cy - r * (upper ? 0.52f : -0.30f);
+            float baseX = cx + side * r * 0.16f;
+            float baseY = cy - r * (upper ? 0.10f : -0.14f);
             path.reset();
-            path.moveTo(cx + r * 0.80f, cy - r * 0.58f); // ponta
-            path.cubicTo(cx + r * 0.35f, cy - r * 0.55f,
-                    cx - r * 0.05f, cy - r * 0.30f,
-                    cx - r * 0.28f, cy - r * 0.12f); // topo até a faixa
-            path.cubicTo(cx - r * 0.55f, cy + r * 0.25f,
-                    cx - r * 0.62f, cy + r * 0.62f,
-                    cx - r * 0.30f, cy + r * 0.78f); // base arredondada
-            path.cubicTo(cx + r * 0.05f, cy + r * 0.88f,
-                    cx + r * 0.55f, cy + r * 0.25f,
-                    cx + r * 0.80f, cy - r * 0.58f); // barriga até a ponta
-            path.close();
-            canvas.drawPath(path, fill(iconColor));
-            canvas.drawPath(path, stroke(accentColor, r * 0.055f));
-            // Bocal cônico à esquerda, por cima da base do corpo
-            path.reset();
-            path.moveTo(cx - r * 0.28f, cy - r * 0.12f);
-            path.lineTo(cx - r * 0.66f, cy - r * 0.58f);
-            path.quadTo(cx - r * 0.82f, cy - r * 0.72f,
-                    cx - r * 0.80f, cy - r * 0.50f);
-            path.lineTo(cx - r * 0.52f, cy + r * 0.28f);
-            path.close();
-            canvas.drawPath(path, fill(iconColor));
-            canvas.drawPath(path, stroke(accentColor, r * 0.055f));
-            // Faixa na base do bocal, com emblema triangular
-            path.reset();
-            path.moveTo(cx - r * 0.40f, cy - r * 0.28f);
-            path.lineTo(cx - r * 0.14f, cy - r * 0.20f);
-            path.lineTo(cx - r * 0.34f, cy + r * 0.34f);
-            path.lineTo(cx - r * 0.58f, cy + r * 0.16f);
+            path.moveTo(baseX, baseY);
+            path.cubicTo(cx + side * r * 0.42f, cy - r * (upper ? 0.62f : -0.02f),
+                    cx + side * r * 0.72f, cy - r * (upper ? 0.66f : -0.28f),
+                    tipX, tipY);
+            path.cubicTo(cx + side * r * 0.62f, cy - r * (upper ? 0.16f : -0.34f),
+                    cx + side * r * 0.34f, cy - r * (upper ? 0.02f : -0.26f),
+                    baseX, baseY);
             path.close();
             canvas.drawPath(path, fill(accentColor));
-            drawTriangle(canvas, cx - r * 0.36f, cy - r * 0.10f,
-                    r * 0.20f, detailColor);
-            // Furos: fileira de cima e fileira de baixo, como na referência
-            float[][] holes = {
-                    {0.08f, -0.18f, 0.105f}, {0.34f, -0.32f, 0.090f},
-                    {0.56f, -0.42f, 0.070f}, {-0.28f, 0.38f, 0.110f},
-                    {-0.02f, 0.30f, 0.100f}, {0.05f, 0.58f, 0.085f},
-            };
-            for (float[] hole : holes) {
-                canvas.drawCircle(cx + hole[0] * r, cy + hole[1] * r,
-                        hole[2] * r, fill(detailColor));
-            }
-            canvas.restore();
+            canvas.drawPath(path, stroke(iconColor, r * 0.045f));
         }
 
         /** Mapa dobrado com rota tracejada e pino. */
@@ -554,9 +582,14 @@ public class OcarinaTouchControls extends FrameLayout {
     private float globalScale = 1f;
     private float opacity = 0.9f;
     private int stickMode = OcarinaData.STICK_MODE_FLOATING;
-    private float stickAreaFrac = 0.44f;
+    private float stickAreaFrac = 0.34f;
     private int cameraSensitivity = 100;
     private boolean cameraInvertY = false;
+    // Compensação do arrastar touch quando o inverter da câmera do
+    // controle físico (FreeLook) muda: o motor soma touch+stick antes de
+    // inverter, então sem compensar o arrastar viraria junto. Com a
+    // compensação, inverter no controle físico só afeta o analógico.
+    private boolean touchInvertXCompensation = false;
 
     // Estado.
     private int visibilityMode = OcarinaData.CONTROLS_VISIBILITY_AUTO;
@@ -582,6 +615,9 @@ public class OcarinaTouchControls extends FrameLayout {
 
     // Barra do modo edição.
     private LinearLayout gearPanel;
+    private Button gearControlsButton;
+    private LinearLayout gamepadPanel;
+    private boolean gamepadPanelOpen;
     private LinearLayout gearConfirmRow;
     private TextView gearVolumeLabel;
     private SeekBar gearVolumeSeek;
@@ -666,18 +702,28 @@ public class OcarinaTouchControls extends FrameLayout {
                 ? OcarinaData.CONTROLS_THEME_N64 : OcarinaData.CONTROLS_THEME_ZELDA;
         globalScale = clampInt(prefs.getInt(OcarinaData.PREF_CONTROLS_SCALE, 100),
                 70, 130) / 100f;
+        // Mínimo de 10% (pedido do César): quase invisível, se ele quiser.
         opacity = clampInt(prefs.getInt(OcarinaData.PREF_CONTROLS_OPACITY, 90),
-                40, 100) / 100f;
+                10, 100) / 100f;
         int newStickMode = OcarinaData.getStickMode(getContext());
         if (newStickMode != stickMode) {
             releaseStick();
         }
         stickMode = newStickMode;
-        stickAreaFrac = clampInt(prefs.getInt(OcarinaData.PREF_STICK_AREA, 44),
+        stickAreaFrac = clampInt(prefs.getInt(OcarinaData.PREF_STICK_AREA, 34),
                 30, 60) / 100f;
         cameraSensitivity = clampInt(
                 prefs.getInt(OcarinaData.PREF_CAMERA_SENSITIVITY, 100), 50, 200);
-        cameraInvertY = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false);
+        // Inverter Y do arrastar: pref do touch combinada com o inverter
+        // da câmera do controle físico (FreeLook.InvertYAxis, padrão
+        // ligado no motor). Se o físico desligar o inverter, o Java
+        // nega o dy uma vez a mais e o arrastar continua igual.
+        boolean gamepadInvertY = OcarinaData.getCVarInt(getContext(),
+                "gSettings.FreeLook.InvertYAxis", 1) != 0;
+        cameraInvertY = prefs.getBoolean(OcarinaData.PREF_CAMERA_INVERT_Y, false)
+                ^ !gamepadInvertY;
+        touchInvertXCompensation = OcarinaData.getCVarInt(getContext(),
+                "gSettings.FreeLook.InvertXAxis", 0) != 0;
         visibilityMode = OcarinaData.getControlsVisibilityMode(getContext());
         loadLayout(prefs);
         applyVisibility();
@@ -708,13 +754,19 @@ public class OcarinaTouchControls extends FrameLayout {
                     button.xFrac = clamp(entry[0], 0.01f, 0.99f);
                     button.yFrac = clamp(entry[1], 0.01f, 0.99f);
                     button.scale = clamp(entry[2], 0.6f, 1.6f);
-                    // Migração: a ocarina saiu do topo e foi para cima do
-                    // escudo. Se o layout salvo ainda tem a posição antiga
-                    // padrão (topo), reseta só ela para o novo padrão; se o
-                    // usuário arrastou a ocarina para outro lugar, respeita.
-                    if ("ocarina".equals(button.def.id)
+                    // Migração de padrão: se a posição salva é (quase) o
+                    // padrão antigo daquele botão, ela não foi
+                    // personalizada — adota o novo padrão (centro livre
+                    // para a câmera). Se o usuário arrastou o botão para
+                    // outro lugar, a posição dele é respeitada.
+                    float[] oldDefault = OLD_DEFAULTS.get(button.def.id);
+                    boolean oldTopOcarina = "ocarina".equals(button.def.id)
                             && Math.abs(button.xFrac - 0.44f) < 0.02f
-                            && Math.abs(button.yFrac - 0.085f) < 0.02f) {
+                            && Math.abs(button.yFrac - 0.085f) < 0.02f;
+                    if (oldTopOcarina
+                            || (oldDefault != null
+                            && Math.abs(button.xFrac - oldDefault[0]) < 0.02f
+                            && Math.abs(button.yFrac - oldDefault[1]) < 0.02f)) {
                         button.xFrac = button.def.defX;
                         button.yFrac = button.def.defY;
                     }
@@ -725,6 +777,12 @@ public class OcarinaTouchControls extends FrameLayout {
                 stickXFrac = clamp(stick[0], 0.01f, 0.99f);
                 stickYFrac = clamp(stick[1], 0.01f, 0.99f);
                 stickScale = clamp(stick[2], 0.6f, 1.6f);
+                // Mesma migração do padrão antigo do analógico.
+                if (Math.abs(stickXFrac - 0.13f) < 0.02f
+                        && Math.abs(stickYFrac - 0.72f) < 0.02f) {
+                    stickXFrac = STICK_DEF_X;
+                    stickYFrac = STICK_DEF_Y;
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "Layout de controles inválido; usando o padrão.", e);
@@ -802,7 +860,7 @@ public class OcarinaTouchControls extends FrameLayout {
             button.setX(button.xFrac * width - size / 2f);
             button.setY(button.yFrac * height - size / 2f);
             boolean uiButton = button.def.kind == KIND_GEAR;
-            button.setAlpha(uiButton ? Math.max(opacity, 0.7f) : opacity);
+            button.setAlpha(opacity);
             if (uiButton && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // Engrenagem no topo: fora das zonas de gesto do
                 // sistema, para o toque não virar gesto de voltar.
@@ -845,7 +903,7 @@ public class OcarinaTouchControls extends FrameLayout {
         stickKnob.setLayoutParams(knobParams);
         stickKnob.setTranslationX(knobOffsetX);
         stickKnob.setTranslationY(knobOffsetY);
-        stickView.setAlpha(Math.max(opacity, 0.55f));
+        stickView.setAlpha(opacity);
         refreshStickVisual();
         applyStickVisibility();
     }
@@ -886,14 +944,18 @@ public class OcarinaTouchControls extends FrameLayout {
     }
 
     private void applyVisibility() {
-        // O overlay em si nunca some por completo: a engrenagem ⚙ continua
-        // acessível mesmo com os controles ocultos (gamepad conectado).
         setVisibility(VISIBLE);
         boolean gameVisible = controlsShown() && !menuVisible && !gearPanelOpen;
+        // Com controle físico conectado (e controles touch ocultos por
+        // causa dele), a engrenagem some junto com os botões — pedido do
+        // César. As configurações voltam pelo Start+Select do controle.
+        // Sem controle físico, no modo Ocultar ela continua acessível.
+        boolean gearHiddenByGamepad = gamepadConnected
+                && visibilityMode != OcarinaData.CONTROLS_VISIBILITY_SHOW;
         for (BtnView button : buttons) {
             boolean show;
             if (button.def.kind == KIND_GEAR) {
-                show = !menuVisible && !editMode;
+                show = !menuVisible && !editMode && !gearHiddenByGamepad;
             } else {
                 show = gameVisible || editMode;
             }
@@ -903,7 +965,11 @@ public class OcarinaTouchControls extends FrameLayout {
             editBar.setVisibility(editMode ? VISIBLE : GONE);
         }
         if (gearPanel != null) {
-            gearPanel.setVisibility(gearPanelOpen ? VISIBLE : GONE);
+            gearPanel.setVisibility(gearPanelOpen && !gamepadPanelOpen
+                    ? VISIBLE : GONE);
+        }
+        if (gamepadPanel != null) {
+            gamepadPanel.setVisibility(gamepadPanelOpen ? VISIBLE : GONE);
         }
         applyStickVisibility();
     }
@@ -1085,10 +1151,40 @@ public class OcarinaTouchControls extends FrameLayout {
             return;
         }
         gamepadConnected = connected;
+        if (!connected && gamepadPanelOpen) {
+            // Desconectou com as configurações do controle abertas:
+            // volta ao mini-painel normal.
+            gamepadPanelOpen = false;
+        }
+        updateGearControlsButton();
         if (!controlsShown()) {
             releaseAllInputs();
         }
         applyVisibility();
+        if (connected) {
+            // Avisozinho rápido (texto do César): com o controle físico
+            // os botões touch e a engrenagem somem; as configurações
+            // voltam pelo Start+Select.
+            Toast.makeText(getContext(),
+                    "Aperte Start+Select para aparecer as configurações do menu.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * Start+Select no controle físico: abre o mini-painel de
+     * configurações (o mesmo da engrenagem, que some com o controle
+     * conectado). Se já estiver aberto, fecha.
+     */
+    public void toggleGearPanelFromGamepad() {
+        if (editMode || menuVisible) {
+            return;
+        }
+        if (gearPanelOpen || gamepadPanelOpen) {
+            closeGearPanel();
+        } else {
+            openGearPanel();
+        }
     }
 
     /** Menu interno do motor visível: botões somem e o toque passa adiante. */
@@ -1097,6 +1193,7 @@ public class OcarinaTouchControls extends FrameLayout {
         if (visible) {
             releaseAllInputs();
             gearPanelOpen = false;
+            gamepadPanelOpen = false;
         }
         applyVisibility();
     }
@@ -1211,6 +1308,24 @@ public class OcarinaTouchControls extends FrameLayout {
         return null;
     }
 
+    /**
+     * Retângulo de arrasto da câmera: da borda direita da área do
+     * analógico (stickAreaFrac, padrão 34% da largura) até o canto
+     * direito da tela, na altura inteira. É uma área bem grande de
+     * propósito (pedido do César): não é só o centro livre entre o
+     * analógico e os botões — inclui os espaços vazios entre/ao redor
+     * dos botões da direita. Os botões têm prioridade dentro do
+     * retângulo (hitButton é testado antes em onPointerDown); só o
+     * toque que não acerta botão nenhum vira arrasto de câmera. Nada
+     * é desenhado na tela por causa deste retângulo.
+     */
+    private boolean isInCameraDragRect(float x, float y) {
+        return x >= stickAreaFrac * getWidth()
+                && x <= getWidth()
+                && y >= 0f
+                && y <= getHeight();
+    }
+
     private boolean hitStick(float x, float y) {
         float dx = x - stickXFrac * getWidth();
         float dy = y - stickYFrac * getHeight();
@@ -1296,11 +1411,13 @@ public class OcarinaTouchControls extends FrameLayout {
         }
 
         // Controles ocultos (opção ou gamepad) ou menu aberto: só a
-        // engrenagem responde; o resto do toque passa para a superfície
-        // do jogo/menu abaixo.
+        // engrenagem responde (e só se estiver visível — com controle
+        // físico ela some junto); o resto do toque passa para a
+        // superfície do jogo/menu abaixo.
         if (!controlsShown() || menuVisible) {
             BtnView hit = hitButton(x, y, true);
-            if (hit != null && hit.def.kind == KIND_GEAR && !menuVisible) {
+            if (hit != null && hit.def.kind == KIND_GEAR && !menuVisible
+                    && hit.getVisibility() == VISIBLE) {
                 haptic();
                 openGearPanel();
                 pointer.role = ROLE_SWALLOW;
@@ -1346,8 +1463,12 @@ public class OcarinaTouchControls extends FrameLayout {
             return true;
         }
 
-        // Fora dos botões e da área do analógico = câmera livre.
-        if (cameraPointerId == MotionEvent.INVALID_POINTER_ID) {
+        // Retângulo da câmera (até o canto direito, altura inteira):
+        // chegou aqui é porque não acertou botão nenhum, então qualquer
+        // área vazia do retângulo — centro, entre e ao redor dos botões
+        // da direita — arrasta a câmera.
+        if (isInCameraDragRect(x, y)
+                && cameraPointerId == MotionEvent.INVALID_POINTER_ID) {
             cameraPointerId = pointerId;
             host.setCameraTouchActive(true);
             pointer.role = ROLE_CAMERA;
@@ -1373,10 +1494,19 @@ public class OcarinaTouchControls extends FrameLayout {
                 // Deltas relativos por evento, em dp, com sensibilidade.
                 // Sem AXIS_RX/RY e sem disparar item: câmera pura, também
                 // mirando em 1ª pessoa (aiming não muda o gesto).
-                float factor = 2.2f * cameraSensitivity / 100f;
+                // O lado nativo ACUMULA os deltas entre frames de lógica
+                // (antes cada evento sobrescrevia o anterior e só o
+                // último delta de cada frame contava — por isso arrastar
+                // quase não mexia a câmera, mesmo a 200%). O motor
+                // multiplica o acumulado por 5 em binang (65536 = 360°);
+                // fator 12 a 100% => ~0,33°/dp, ou seja, arrastar
+                // ~350dp gira a câmera ~115°. A sensibilidade (50–200%)
+                // escala isso proporcionalmente.
+                float factor = 12f * cameraSensitivity / 100f;
                 float dxDp = dx / density;
                 float dyDp = dy / density;
-                host.setCameraState(0, dxDp * factor);
+                host.setCameraState(0,
+                        (touchInvertXCompensation ? -dxDp : dxDp) * factor);
                 host.setCameraState(1, (cameraInvertY ? -dyDp : dyDp) * factor);
                 break;
             }
@@ -1600,6 +1730,8 @@ public class OcarinaTouchControls extends FrameLayout {
     private void openGearPanel() {
         releaseAllInputs();
         gearPanelOpen = true;
+        gamepadPanelOpen = false;
+        updateGearControlsButton();
         host.setGearPanelPaused(true);
         gearConfirmRow.setVisibility(GONE);
         int volume = Math.max(0, Math.min(100, OcarinaData.getCVarInt(
@@ -1611,9 +1743,158 @@ public class OcarinaTouchControls extends FrameLayout {
 
     private void closeGearPanel() {
         gearPanelOpen = false;
+        gamepadPanelOpen = false;
         gearConfirmRow.setVisibility(GONE);
         host.setGearPanelPaused(false);
         applyVisibility();
+    }
+
+    /**
+     * Item do mini-painel: sem controle físico, "Editar controles"
+     * (layout touch); com controle físico conectado, no lugar dele
+     * aparece "Configurações do controle físico" (pedido do César).
+     * Start+Select abre este mesmo mini-painel, igual à engrenagem.
+     */
+    private void updateGearControlsButton() {
+        if (gearControlsButton == null) {
+            return;
+        }
+        if (gamepadConnected) {
+            gearControlsButton.setText("Configurações do controle físico");
+            gearControlsButton.setOnClickListener(v -> openGamepadPanel());
+        } else {
+            gearControlsButton.setText("Editar controles");
+            gearControlsButton.setOnClickListener(v -> enterEditMode());
+        }
+    }
+
+    private void openGamepadPanel() {
+        gamepadPanelOpen = true;
+        applyVisibility();
+        // Foco inicial para navegar com o D-pad do controle.
+        gamepadPanel.post(() -> {
+            View first = findFirstFocusable(gamepadPanel);
+            if (first != null) {
+                first.requestFocus();
+            }
+        });
+    }
+
+    private void closeGamepadPanel() {
+        gamepadPanelOpen = false;
+        applyVisibility();
+        if (gearControlsButton != null) {
+            gearControlsButton.requestFocus();
+        }
+    }
+
+    public boolean isGamepadPanelOpen() {
+        return gamepadPanelOpen;
+    }
+
+    private View findFirstFocusable(View view) {
+        if (view.getVisibility() != VISIBLE) {
+            return null;
+        }
+        if (view.isFocusable() && !(view instanceof LinearLayout)
+                && !(view instanceof ScrollView)) {
+            return view;
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findFirstFocusable(group.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void collectFocusable(View view, List<View> out) {
+        if (view.getVisibility() != VISIBLE) {
+            return;
+        }
+        if (view.isFocusable() && !(view instanceof LinearLayout)
+                && !(view instanceof ScrollView)) {
+            out.add(view);
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectFocusable(group.getChildAt(i), out);
+            }
+        }
+    }
+
+    /**
+     * Navegação do mini-painel/sub-painel com o controle físico:
+     * D-pad move o foco, A confirma, B volta/fecha. Chamado pela
+     * MainActivity com o painel aberto; retorna true se consumiu a
+     * tecla (não vaza para o jogo, que está pausado pelo painel).
+     */
+    public boolean handleGamepadPanelKey(int keyCode, int action) {
+        if (!gearPanelOpen && !gamepadPanelOpen) {
+            return false;
+        }
+        if (action != KeyEvent.ACTION_DOWN) {
+            return true; // consome também o soltar, sem vazar pro jogo
+        }
+        View panel = gamepadPanelOpen ? gamepadPanel : gearPanel;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN: {
+                List<View> focusables = new ArrayList<>();
+                collectFocusable(panel, focusables);
+                if (focusables.isEmpty()) {
+                    return true;
+                }
+                View current = panel.findFocus();
+                int index = focusables.indexOf(current);
+                int delta = keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+                int next = index < 0 ? 0
+                        : Math.max(0, Math.min(focusables.size() - 1, index + delta));
+                View target = focusables.get(next);
+                target.requestFocus();
+                target.requestRectangleOnScreen(new Rect(0, 0,
+                        target.getWidth(), target.getHeight()), false);
+                return true;
+            }
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT: {
+                View current = panel.findFocus();
+                if (current instanceof SeekBar) {
+                    // O próprio SeekBar trata D-pad esquerda/direita e
+                    // avisa o listener (persistência no onStopTracking).
+                    current.dispatchKeyEvent(
+                            new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));
+                    current.dispatchKeyEvent(
+                            new KeyEvent(KeyEvent.ACTION_UP, keyCode));
+                }
+                return true;
+            }
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_DPAD_CENTER: {
+                View current = panel.findFocus();
+                if (current != null) {
+                    current.performClick();
+                }
+                return true;
+            }
+            case KeyEvent.KEYCODE_BUTTON_B: {
+                if (gamepadPanelOpen) {
+                    closeGamepadPanel();
+                } else if (gearConfirmRow.getVisibility() == VISIBLE) {
+                    gearConfirmRow.setVisibility(GONE);
+                } else {
+                    closeGearPanel();
+                }
+                return true;
+            }
+            default:
+                return true;
+        }
     }
 
     public boolean isGearPanelOpen() {
@@ -1622,7 +1903,7 @@ public class OcarinaTouchControls extends FrameLayout {
 
     /** Jogo deve estar pausado pela engrenagem/editor? */
     public boolean isPauseRequested() {
-        return gearPanelOpen || editMode;
+        return gearPanelOpen || gamepadPanelOpen || editMode;
     }
 
     private Button gearPanelButton(Context context, String label,
@@ -1634,6 +1915,8 @@ public class OcarinaTouchControls extends FrameLayout {
         params.setMargins(0, Math.round(dp(4)), 0, Math.round(dp(4)));
         button.setLayoutParams(params);
         button.setTextSize(14);
+        button.setFocusable(true);
+        OcarinaGamepadSettings.addFocusHighlight(context, button);
         return button;
     }
 
@@ -1697,8 +1980,9 @@ public class OcarinaTouchControls extends FrameLayout {
                 });
         gearPanel.addView(gearVolumeSeek);
 
-        gearPanel.addView(gearPanelButton(context, "Editar controles",
-                v -> enterEditMode()));
+        gearControlsButton = gearPanelButton(context, "Editar controles",
+                v -> enterEditMode());
+        gearPanel.addView(gearControlsButton);
         gearPanel.addView(gearPanelButton(context, "Voltar ao menu",
                 v -> gearConfirmRow.setVisibility(VISIBLE)));
 
@@ -1735,6 +2019,61 @@ public class OcarinaTouchControls extends FrameLayout {
         gearPanel.setLayoutParams(params);
         gearPanel.setVisibility(GONE);
         addView(gearPanel);
+        buildGamepadPanel(context);
+        updateGearControlsButton();
+    }
+
+    /**
+     * Sub-painel das configurações do controle físico: mesma tela
+     * compartilhada com o launcher (OcarinaGamepadSettings), com
+     * rolagem e botão Voltar. Mudanças valem na hora no motor.
+     */
+    private void buildGamepadPanel(Context context) {
+        gamepadPanel = new LinearLayout(context);
+        gamepadPanel.setOrientation(LinearLayout.VERTICAL);
+        gamepadPanel.setPadding(Math.round(dp(16)), Math.round(dp(12)),
+                Math.round(dp(16)), Math.round(dp(12)));
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.RECTANGLE);
+        background.setCornerRadius(dp(24));
+        background.setColor(Color.argb(235, 8, 30, 28));
+        background.setStroke(Math.max(1, Math.round(dp(1.5f))),
+                Color.argb(210, 232, 196, 106));
+        gamepadPanel.setBackground(background);
+        gamepadPanel.setClickable(true);
+
+        ScrollView scroll = new ScrollView(context);
+        LinearLayout content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+        OcarinaGamepadSettings.build(context, content,
+                new OcarinaGamepadSettings.Applier() {
+                    @Override
+                    public void applyInt(String cvar, int value) {
+                        host.applyCVarImmediate(cvar, value, false);
+                        // Inverter câmera do físico não pode virar o
+                        // arrastar touch junto: recalcula a compensação.
+                        refreshFromPrefs();
+                    }
+
+                    @Override
+                    public void applyFloat(String cvar, float value) {
+                        host.applyCVarImmediate(cvar, value, true);
+                    }
+                }, true);
+        scroll.addView(content);
+        int maxHeight = Math.round(
+                context.getResources().getDisplayMetrics().heightPixels * 0.72f);
+        gamepadPanel.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, maxHeight));
+        gamepadPanel.addView(gearPanelButton(context, "Voltar",
+                v -> closeGamepadPanel()));
+
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                Math.round(dp(420)), FrameLayout.LayoutParams.WRAP_CONTENT);
+        params.gravity = Gravity.CENTER;
+        gamepadPanel.setLayoutParams(params);
+        gamepadPanel.setVisibility(GONE);
+        addView(gamepadPanel);
     }
 
     private Button editBarButton(Context context, String label,
@@ -1852,7 +2191,7 @@ public class OcarinaTouchControls extends FrameLayout {
     }
 
     private void changeOpacity(float delta) {
-        opacity = clamp(opacity + delta, 0.4f, 1.0f);
+        opacity = clamp(opacity + delta, 0.1f, 1.0f);
         layoutButtons();
         updateEditBarLabels();
     }

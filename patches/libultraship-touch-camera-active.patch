@@ -1,28 +1,41 @@
 diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
-index 839343b0..7775d46 100644
+index 839343b..de9708d 100644
 --- a/src/ship/port/mobile/MobileImpl.cpp
 +++ b/src/ship/port/mobile/MobileImpl.cpp
-@@ -125,6 +125,7 @@ void Ship::Mobile::InjectMenuNavKeys() {
+@@ -125,31 +125,59 @@ void Ship::Mobile::InjectMenuNavKeys() {
  
  static std::atomic<float> sTouchCamX{0.0f};
  static std::atomic<float> sTouchCamY{0.0f};
++// Ocarina Mobile: true while the camera finger is down (overlay drag).
 +static std::atomic<bool> sTouchCamActive{false};
  static std::atomic<bool> sFreeLookTouchEnabled{false};
  static std::atomic<bool> sTouchItemButtonPulse{false};
  static std::atomic<bool> sTouchItemButtonHeld{false};
-@@ -137,17 +138,30 @@ extern "C" void JNICALL Java_com_dishii_soh_MainActivity_setCameraState(JNIEnv*
-     }
- }
  
+ extern "C" void JNICALL Java_com_dishii_soh_MainActivity_setCameraState(JNIEnv* env, jobject obj, jint axis, jfloat value) {
++    // Ocarina Mobile: value is a per-event drag delta (dp * sensitivity
++    // factor), and many touch events land between two logic frames.
++    // ACCUMULATE them: storing each delta used to overwrite the previous
++    // one, so only the last tiny delta of each frame reached the camera
++    // and dragging barely moved it, even at 200% sensitivity.
+     if (axis == 0) {
+-        sTouchCamX.store(value);
++        sTouchCamX.fetch_add(value);
+     } else if (axis == 1) {
+-        sTouchCamY.store(value);
++        sTouchCamY.fetch_add(value);
++    }
++}
++
 +extern "C" void JNICALL Java_com_dishii_soh_MainActivity_setCameraTouchActive(JNIEnv* env, jobject obj,
 +                                                                              jboolean active) {
 +    sTouchCamActive.store(active == JNI_TRUE);
 +    if (active != JNI_TRUE) {
 +        sTouchCamX.store(0.0f);
 +        sTouchCamY.store(0.0f);
-+    }
-+}
-+
+     }
+ }
+ 
  bool Ship::Mobile::HasTouchCameraInput() {
 -    if (!sFreeLookTouchEnabled.load()) {
 +    if (!sFreeLookTouchEnabled.load() || !sTouchCamActive.load()) {
@@ -40,8 +53,18 @@ index 839343b0..7775d46 100644
      }
 -    *camX += sTouchCamX.exchange(0.0f);
 -    *camY += sTouchCamY.exchange(0.0f);
-+    // Keep applying the held touch-stick state every frame. Java clears it
-+    // when the finger is lifted.
-+    *camX += sTouchCamX.load();
-+    *camY += sTouchCamY.load();
++    // Consume the accumulated drag once per logic frame. The clamp only
++    // guards against a huge jump if deltas piled up while the camera was
++    // not consuming them (dialog, shield held, cutscene): 900 units is
++    // already ~75dp of drag in a single frame at 100% sensitivity.
++    float dx = sTouchCamX.exchange(0.0f);
++    float dy = sTouchCamY.exchange(0.0f);
++    if (dx > 900.0f) dx = 900.0f;
++    if (dx < -900.0f) dx = -900.0f;
++    if (dy > 900.0f) dy = 900.0f;
++    if (dy < -900.0f) dy = -900.0f;
++    *camX += dx;
++    *camY += dy;
  }
+ 
+ extern "C" bool Ship_Mobile_HasTouchCameraInput(void) {

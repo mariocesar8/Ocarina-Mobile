@@ -65,6 +65,14 @@ class Extractor {
     bool Run(std::string searchPath, RomSearchMode searchMode = RomSearchMode::Both);
     bool CallZapd(std::string installPath, std::string exportdir, std::atomic<size_t>* extractCount,
                   std::atomic<size_t>* totalExtract);
+    // Ocarina Mobile: extração fora do jogo (launcher/serviço Android),
+    // sem janela, sem SDL e sem caixas de diálogo. Códigos de retorno:
+    // 0 ok, 1 tamanho inválido, 2 CRC não reconhecido, 3 comprimido,
+    // 4 falha de IO/ZAPD.
+    int PrepareRomFile(const std::string& romPath);
+    int CallZapdStandalone(const std::string& installPath, const std::string& exportDir,
+                           const std::string& tempBase, std::atomic<size_t>* extractCount,
+                           std::atomic<size_t>* totalExtract);
     const char* GetZapdStr();
     std::string Mkdtemp();
 };

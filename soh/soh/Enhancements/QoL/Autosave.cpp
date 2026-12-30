@@ -16,7 +16,10 @@ static uint64_t lastSaveTimestamp;
 #define CVAR_AUTOSAVE_NAME CVAR_ENHANCEMENT("Autosave")
 #define CVAR_AUTOSAVE_DEFAULT AUTOSAVE_OFF
 #define CVAR_AUTOSAVE_VALUE CVarGetInteger(CVAR_AUTOSAVE_NAME, CVAR_AUTOSAVE_DEFAULT)
-static constexpr uint64_t THREE_MINUTES_IN_UNIX = 3 * 60000;
+// Ocarina Mobile: autosave a cada 1 minuto (original do motor: 3 minutos).
+// O salvamento em si e barato (arquivo pequeno) e as guardas de
+// Autosave_CanSave continuam valendo: fora de dialogos/cenas, sem pausa etc.
+static constexpr uint64_t AUTOSAVE_INTERVAL_IN_UNIX = 1 * 60000;
 
 typedef enum {
     AUTOSAVE_OFF,
@@ -43,7 +46,8 @@ static void Autosave_PerformSave() {
     Play_PerformSave(gPlayState);
 
     // Send notification
-    if (CVarGetInteger(CVAR_ENHANCEMENT("AutosaveNotification"), 1)) {
+    // Ocarina Mobile: sem aviso a cada minuto por padrao.
+    if (CVarGetInteger(CVAR_ENHANCEMENT("AutosaveNotification"), 0)) {
         Notification::Emit({
             .message = "Game autosaved",
         });
@@ -53,7 +57,7 @@ static void Autosave_PerformSave() {
 static void Autosave_IntervalSave() {
     // Check if the interval has passed in minutes.
     uint64_t currentTimestamp = GetUnixTimestamp();
-    if ((currentTimestamp - lastSaveTimestamp) < THREE_MINUTES_IN_UNIX) {
+    if ((currentTimestamp - lastSaveTimestamp) < AUTOSAVE_INTERVAL_IN_UNIX) {
         return;
     }
 

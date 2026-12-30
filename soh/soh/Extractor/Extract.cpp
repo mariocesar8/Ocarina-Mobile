@@ -769,6 +769,159 @@ bool Extractor::CallZapd(std::string installPath, std::string exportdir, std::at
     return false;
 }
 
+
+// ---------------------------------------------------------------------------
+// Ocarina Mobile: extração standalone para o launcher Android.
+// Mesmo núcleo do fluxo antigo (validação + ZAPD), mas sem picker, sem
+// caixas SDL e sem depender de Activity: o Java já tem o caminho da ROM,
+// recebe código de erro e lê o progresso pelos atomics existentes.
+// ---------------------------------------------------------------------------
+
+int Extractor::PrepareRomFile(const std::string& romPath) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(romPath, ec)) {
+        return 4;
+    }
+    SetRomInfo(romPath);
+    if (!ValidateRomSize()) {
+        return 1;
+    }
+    std::ifstream inFile(romPath, std::ios::in | std::ios::binary);
+    if (!inFile.is_open()) {
+        return 4;
+    }
+    inFile.read((char*)mRomData.get(), mCurRomSize);
+    if (!inFile) {
+        return 4;
+    }
+    inFile.close();
+    BitConverter::RomToBigEndian(mRomData.get(), mCurRomSize);
+    if (!ValidateNotCompressed()) {
+        return 3;
+    }
+    if (!ValidateAndFixRom()) {
+        return 2;
+    }
+    return 0;
+}
+
+int Extractor::CallZapdStandalone(const std::string& installPath, const std::string& exportDir,
+                                  const std::string& tempBase, std::atomic<size_t>* extractCount,
+                                  std::atomic<size_t>* totalExtract) {
+    constexpr int argc = 22;
+    char xmlPath[1024];
+    char confPath[1024];
+    char portVersion[18];
+    std::array<const char*, argc> argv;
+    const char* version = GetZapdVerStr();
+    const char* otrFile = IsMasterQuest() ? "oot-mq.o2r" : "oot.o2r";
+
+    std::string romPath = std::filesystem::absolute(mCurrentRomPath).string();
+    std::string install = std::filesystem::absolute(installPath).string();
+    std::string exportPath = std::filesystem::absolute(exportDir).string();
+    std::string curdir = std::filesystem::current_path().string();
+    std::string tempdir;
+
+    try {
+        // Pasta temporária conhecida, sob a base vinda do Java (nada de
+        // SDL_AndroidGetExternalStoragePath, que pressupõe Activity).
+        static const char charset[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        for (int attempt = 0; attempt < 20 && tempdir.empty(); attempt++) {
+            std::string candidate = tempBase + "/.extractor-tmp-";
+            for (int i = 0; i < 6; i++) {
+                candidate += charset[ShipUtils::Random(0, sizeof(charset) - 1)];
+            }
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec)) {
+                tempdir = candidate;
+            }
+        }
+        if (tempdir.empty()) {
+            return 4;
+        }
+
+        std::filesystem::copy(install + "/assets", tempdir + "/assets",
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::update_existing);
+        std::filesystem::current_path(tempdir);
+
+#ifdef __ANDROID__
+        snprintf(xmlPath, 1024, "assets/extractor/xmls/%s", version);
+        snprintf(confPath, 1024, "assets/extractor/Config_%s.xml", version);
+#else
+        snprintf(xmlPath, 1024, "assets/xml/%s", version);
+        snprintf(confPath, 1024, "assets/Config_%s.xml", version);
+#endif
+        snprintf(portVersion, 18, "%d.%d.%d", gBuildVersionMajor, gBuildVersionMinor, gBuildVersionPatch);
+
+        argv[0] = "ZAPD";
+        argv[1] = "ed";
+        argv[2] = "-i";
+        argv[3] = xmlPath;
+        argv[4] = "-b";
+        argv[5] = romPath.c_str();
+        argv[6] = "-fl";
+#ifdef __ANDROID__
+        argv[7] = "assets/extractor/filelists";
+#else
+        argv[7] = "assets/filelists";
+#endif
+        argv[8] = "-gsf";
+        argv[9] = "0";
+        argv[10] = "-rconf";
+        argv[11] = confPath;
+        argv[12] = "-se";
+        argv[13] = "OTR";
+        argv[14] = "--otrfile";
+        argv[15] = otrFile;
+        argv[16] = "--portVer";
+        argv[17] = portVersion;
+        argv[18] = "-o";
+        argv[19] = "placeholder";
+        argv[20] = "-osf";
+        argv[21] = "placeholder";
+
+        int zapdResult = zapd_report(argc, (char**)argv.data(), extractCount, totalExtract);
+
+        // Publicação atômica: gera .part na pasta raiz e renomeia, para
+        // nunca deixar um oot.o2r parcial parecendo pronto.
+        std::string generated = std::string(otrFile);
+        std::error_code ec;
+        if (zapdResult != 0 || !std::filesystem::is_regular_file(generated, ec) ||
+            std::filesystem::file_size(generated, ec) == 0) {
+            std::filesystem::current_path(curdir);
+            std::filesystem::remove_all(tempdir, ec);
+            return 4;
+        }
+        std::string partPath = exportPath + "/" + otrFile + ".part";
+        std::string finalPath = exportPath + "/" + otrFile;
+        std::filesystem::copy(generated, partPath, std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::current_path(curdir);
+        std::filesystem::remove_all(tempdir, ec);
+        std::filesystem::rename(partPath, finalPath, ec);
+        if (ec) {
+            // rename sobre arquivo existente pode falhar em alguns
+            // filesystems: remove o antigo e tenta de novo.
+            std::filesystem::remove(finalPath, ec);
+            ec.clear();
+            std::filesystem::rename(partPath, finalPath, ec);
+            if (ec) {
+                return 4;
+            }
+        }
+        return 0;
+    } catch (...) {
+        // Restaura cwd e limpa o temp em qualquer falha (o fluxo antigo
+        // deixava os dois para trás quando uma exceção propagava).
+        std::error_code ec;
+        std::filesystem::current_path(curdir, ec);
+        if (!tempdir.empty()) {
+            std::filesystem::remove_all(tempdir, ec);
+        }
+        return 4;
+    }
+}
+
 static void MessageboxWorker() {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Extracting",
                              "Extraction will now begin in the background.\n\nPlease be patient for the process to "

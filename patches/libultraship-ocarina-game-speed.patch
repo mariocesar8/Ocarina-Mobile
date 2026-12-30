@@ -1,0 +1,99 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index 3049c31..06f78bb 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -24,6 +24,13 @@ class Mobile {
+     // OCARINA_PERF_STATS: FPS/tempo de frame reais do motor para o
+     // painel de desempenho (MainActivity.onFrameStatsFromNative).
+     static void ReportFrameStats(float fps, float frameMs);
++    // OCARINA_GAME_SPEED: velocidade real da simulacao em % (100% =
++    // normal), para o painel de desempenho mostrar slowdown. Chamado
++    // uma vez por frame de logica do jogo (Graph_ProcessGfxCommands)
++    // com a taxa original daquele frame (60 / R_UPDATE_RATE, ex.: 20
++    // na gameplay, 60 em menus). Nao deriva do FPS de renderizacao:
++    // com interpolacao o FPS pode estar alto e a simulacao lenta.
++    static void NoteLogicFrame(int originalFps);
+     // OCARINA_GEAR_PANEL: mini-painel da engrenagem do overlay touch.
+     // Pausa o jogo congelando o loop de frames (WaitWhileGearPanelPaused,
+     // chamado no Graph_StartFrame) e aplica o volume principal do slider
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index a377053..0b424eb 100644
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -285,9 +285,56 @@ void Ship::Mobile::SetDoActionLabel(int action) {
+     sLastDoAction = action;
+ }
+ 
++// OCARINA_GAME_SPEED (Ocarina Mobile): velocidade real da simulacao.
++// Cada frame de logica avanca o tempo do jogo em 1/originalFps segundo
++// (gameplay: 1/20s; menus: 1/60s). Somando esse avanco numa janela de
++// ~0,5s e dividindo pelo tempo real decorrido, sai a velocidade em %:
++// 100% = normal, 50% = slowdown pela metade. E a simulacao de verdade,
++// nao o FPS apresentado (interpolacao pode mostrar 60 FPS com o jogo
++// lento). Media movel exponencial curta para a leitura nao piscar.
++// Mesma thread do jogo nos dois lados (NoteLogicFrame no
++// Graph_ProcessGfxCommands, ReportFrameStats no SwapBuffersBegin).
++static float sGameSpeedPercent = -1.0f;
++
++void Ship::Mobile::NoteLogicFrame(int originalFps) {
++    if (originalFps <= 0) {
++        return;
++    }
++    static Uint64 sWindowStart = 0;
++    static double sGameSeconds = 0.0;
++    Uint64 now = SDL_GetPerformanceCounter();
++    if (sWindowStart == 0) {
++        sWindowStart = now;
++        sGameSeconds = 0.0;
++    }
++    double elapsed = (double)(now - sWindowStart) /
++                     (double)SDL_GetPerformanceFrequency();
++    if (elapsed > 2.0) {
++        // Jogo ficou parado (painel da engrenagem, app em segundo
++        // plano, carregamento): recomeca a janela em vez de reportar
++        // um slowdown falso ao voltar.
++        sWindowStart = now;
++        sGameSeconds = 0.0;
++        elapsed = 0.0;
++    }
++    sGameSeconds += 1.0 / (double)originalFps;
++    if (elapsed >= 0.5) {
++        float speed = (float)(100.0 * sGameSeconds / elapsed);
++        if (speed < 0.0f) {
++            speed = 0.0f;
++        }
++        sGameSpeedPercent = sGameSpeedPercent < 0.0f
++                                ? speed
++                                : sGameSpeedPercent * 0.5f + speed * 0.5f;
++        sWindowStart = now;
++        sGameSeconds = 0.0;
++    }
++}
++
+ // OCARINA_PERF_STATS (Ocarina Mobile): reporta FPS/tempo de frame reais
+-// (quadros apresentados contados no SwapBuffersBegin) para o painel de
+-// desempenho no Java. Chamado no maximo ~2x por segundo.
++// (quadros apresentados contados no SwapBuffersBegin) e a velocidade
++// da simulacao (OCARINA_GAME_SPEED) para o painel de desempenho no
++// Java. Chamado no maximo ~2x por segundo.
+ void Ship::Mobile::ReportFrameStats(float fps, float frameMs) {
+     JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+     if (env == nullptr) {
+@@ -303,14 +350,15 @@ void Ship::Mobile::ReportFrameStats(float fps, float frameMs) {
+         env->DeleteLocalRef(javaObject);
+         return;
+     }
+-    jmethodID method = env->GetMethodID(javaClass, "onFrameStatsFromNative", "(FF)V");
++    jmethodID method = env->GetMethodID(javaClass, "onFrameStatsFromNative", "(FFF)V");
+     if (method == nullptr) {
+         env->ExceptionClear();
+         env->DeleteLocalRef(javaClass);
+         env->DeleteLocalRef(javaObject);
+         return;
+     }
+-    env->CallVoidMethod(javaObject, method, (jfloat)fps, (jfloat)frameMs);
++    env->CallVoidMethod(javaObject, method, (jfloat)fps, (jfloat)frameMs,
++                        (jfloat)sGameSpeedPercent);
+     env->DeleteLocalRef(javaClass);
+     env->DeleteLocalRef(javaObject);
+ }

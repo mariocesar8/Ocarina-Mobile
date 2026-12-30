@@ -1,0 +1,267 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index 26d849e..3049c31 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -30,6 +30,10 @@ class Mobile {
+     // na hora (ApplyPendingMasterVolume, na thread do jogo).
+     static void WaitWhileGearPanelPaused();
+     static void ApplyPendingMasterVolume();
++    // OCARINA_GAMEPAD: configuracoes do controle fisico mexidas no
++    // mini-painel (Start+Select) valem na hora, aplicadas na thread do
++    // jogo (ApplyPendingGamepadSettings, junto do volume pendente).
++    static void ApplyPendingGamepadSettings();
+     static bool IsTouchItemButtonPulse();
+     static bool IsTouchItemButtonHeld();
+ #endif
+diff --git a/src/libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.cpp b/src/libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.cpp
+index c431c34..c6fa8af 100644
+--- a/src/libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.cpp
++++ b/src/libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.cpp
+@@ -71,15 +71,19 @@ void ControllerDefaultMappings::SetDefaultSDLButtonToButtonMappings(
+         return;
+     }
+ 
++    // OCARINA_GAMEPAD: defaults do controle fisico (instalacao nova; quem ja
++    // tem config e migrado no ControlDeck::Init). Y=A, X=B, L3/R3=Z (mira),
++    // D-pad = C-buttons (itens). RB/Guide ficam livres.
+     Ship::ControllerDefaultMappings::SetDefaultSDLButtonToButtonMappings({
+-        { BTN_A, { SDL_CONTROLLER_BUTTON_A } },
+-        { BTN_B, { SDL_CONTROLLER_BUTTON_B } },
++        { BTN_A, { SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_Y } },
++        { BTN_B, { SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X } },
+         { BTN_L, { SDL_CONTROLLER_BUTTON_LEFTSHOULDER } },
+         { BTN_START, { SDL_CONTROLLER_BUTTON_START } },
+-        { BTN_DUP, { SDL_CONTROLLER_BUTTON_DPAD_UP } },
+-        { BTN_DDOWN, { SDL_CONTROLLER_BUTTON_DPAD_DOWN } },
+-        { BTN_DLEFT, { SDL_CONTROLLER_BUTTON_DPAD_LEFT } },
+-        { BTN_DRIGHT, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT } },
++        { BTN_Z, { SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK } },
++        { BTN_CUP, { SDL_CONTROLLER_BUTTON_DPAD_UP } },
++        { BTN_CDOWN, { SDL_CONTROLLER_BUTTON_DPAD_DOWN } },
++        { BTN_CLEFT, { SDL_CONTROLLER_BUTTON_DPAD_LEFT } },
++        { BTN_CRIGHT, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT } },
+     });
+ }
+ 
+@@ -92,13 +96,11 @@ void ControllerDefaultMappings::SetDefaultSDLAxisDirectionToButtonMappings(
+         return;
+     }
+ 
++    // OCARINA_GAMEPAD: sem eixo-direito -> C-buttons; o analogico direito
++    // e somente camera (o eixo continua alimentando o RIGHT_STICK).
+     Ship::ControllerDefaultMappings::SetDefaultSDLAxisDirectionToButtonMappings({
+         { BTN_R, { { SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1 } } },
+         { BTN_Z, { { SDL_CONTROLLER_AXIS_TRIGGERLEFT, 1 } } },
+-        { BTN_CUP, { { SDL_CONTROLLER_AXIS_RIGHTY, -1 } } },
+-        { BTN_CDOWN, { { SDL_CONTROLLER_AXIS_RIGHTY, 1 } } },
+-        { BTN_CLEFT, { { SDL_CONTROLLER_AXIS_RIGHTX, -1 } } },
+-        { BTN_CRIGHT, { { SDL_CONTROLLER_AXIS_RIGHTX, 1 } } },
+     });
+ }
+ } // namespace LUS
+diff --git a/src/ship/controller/controldeck/ControlDeck.cpp b/src/ship/controller/controldeck/ControlDeck.cpp
+index 1e419fc..3ddd827 100644
+--- a/src/ship/controller/controldeck/ControlDeck.cpp
++++ b/src/ship/controller/controldeck/ControlDeck.cpp
+@@ -9,6 +9,7 @@
+ #ifdef __ANDROID__
+ #include "libultraship/libultra/controller.h"
+ #include "ship/controller/controldevice/controller/mapping/sdl/SDLButtonToButtonMapping.h"
++#include "ship/controller/controldevice/controller/mapping/sdl/SDLAxisDirectionToButtonMapping.h"
+ #endif
+ 
+ namespace Ship {
+@@ -78,6 +79,84 @@ void ControlDeck::Init(uint8_t* controllerBits) {
+                 button->SaveButtonMappingIdsToConfig();
+             }
+         }
++
++        // OCARINA_GAMEPAD (Ocarina Mobile): mapeamento do controle fisico
++        // pedido pelo Cesar, garantido aqui porque quem ja tem config salva
++        // nunca receberia defaults novos. Idempotente: adiciona o que falta
++        // e remove o que sobra, salvando so quando muda algo.
++        //   Y = A (acao), X = B (espada), clique nos analogicos (L3/R3) = Z
++        //   (travar mira), D-pad = C-buttons (itens; cima = C-cima/Navi).
++        //   Analogico direito SOMENTE camera: removemos os mapeamentos
++        //   eixo-direito -> C-buttons dos defaults/config antiga (era o que
++        //   disparava item/foco ao mexer a camera). Tambem saem os antigos
++        //   X/Y/RB/Guide -> C (overlay touch antigo) e D-pad -> BTN_D*
++        //   (D-pad agora e item; DpadEquips fica sem fonte no fisico).
++        //   Mantidos: A/B/LB(mapa)/Start, LT = Z, RT = R (escudo).
++        const struct {
++            CONTROLLERBUTTONS_T bitmask;
++            SDL_GameControllerButton sdlButton;
++        } kGamepadButtons[] = {
++            { BTN_A, SDL_CONTROLLER_BUTTON_Y },
++            { BTN_B, SDL_CONTROLLER_BUTTON_X },
++            { BTN_Z, SDL_CONTROLLER_BUTTON_LEFTSTICK },
++            { BTN_Z, SDL_CONTROLLER_BUTTON_RIGHTSTICK },
++        };
++        for (const auto& entry : kGamepadButtons) {
++            auto button = controller->GetButtonByBitmask(entry.bitmask);
++            if (button == nullptr) {
++                continue;
++            }
++            auto mapping = std::make_shared<SDLButtonToButtonMapping>(0, entry.bitmask, entry.sdlButton);
++            if (button->GetButtonMappingById(mapping->GetButtonMappingId()) == nullptr) {
++                button->AddButtonMapping(mapping);
++                mapping->SaveToConfig();
++                button->SaveButtonMappingIdsToConfig();
++            }
++        }
++        const struct {
++            CONTROLLERBUTTONS_T bitmask;
++            SDL_GameControllerButton sdlButton;
++        } kRemovedButtons[] = {
++            { BTN_CLEFT, SDL_CONTROLLER_BUTTON_X },
++            { BTN_CDOWN, SDL_CONTROLLER_BUTTON_Y },
++            { BTN_CRIGHT, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
++            { BTN_CUP, SDL_CONTROLLER_BUTTON_GUIDE },
++            { BTN_DUP, SDL_CONTROLLER_BUTTON_DPAD_UP },
++            { BTN_DDOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN },
++            { BTN_DLEFT, SDL_CONTROLLER_BUTTON_DPAD_LEFT },
++            { BTN_DRIGHT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
++        };
++        for (const auto& entry : kRemovedButtons) {
++            auto button = controller->GetButtonByBitmask(entry.bitmask);
++            if (button == nullptr) {
++                continue;
++            }
++            auto mapping = std::make_shared<SDLButtonToButtonMapping>(0, entry.bitmask, entry.sdlButton);
++            if (button->GetButtonMappingById(mapping->GetButtonMappingId()) != nullptr) {
++                button->ClearButtonMapping(mapping->GetButtonMappingId());
++            }
++        }
++        const struct {
++            CONTROLLERBUTTONS_T bitmask;
++            SDL_GameControllerAxis sdlAxis;
++            int32_t direction;
++        } kRemovedAxes[] = {
++            { BTN_CUP, SDL_CONTROLLER_AXIS_RIGHTY, -1 },
++            { BTN_CDOWN, SDL_CONTROLLER_AXIS_RIGHTY, 1 },
++            { BTN_CLEFT, SDL_CONTROLLER_AXIS_RIGHTX, -1 },
++            { BTN_CRIGHT, SDL_CONTROLLER_AXIS_RIGHTX, 1 },
++        };
++        for (const auto& entry : kRemovedAxes) {
++            auto button = controller->GetButtonByBitmask(entry.bitmask);
++            if (button == nullptr) {
++                continue;
++            }
++            auto mapping =
++                std::make_shared<SDLAxisDirectionToButtonMapping>(0, entry.bitmask, entry.sdlAxis, entry.direction);
++            if (button->GetButtonMappingById(mapping->GetButtonMappingId()) != nullptr) {
++                button->ClearButtonMapping(mapping->GetButtonMappingId());
++            }
++        }
+     }
+ #endif
+ }
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index 7042f13..a377053 100644
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -30,6 +30,14 @@ void Ship::Mobile::ImGuiProcessEvent(bool wantsTextInput) {
+ #include <SDL_gamecontroller.h>
+ #include <jni.h>
+ #include <atomic>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include "ship/Context.h"
++#include "ship/controller/controldeck/ControlDeck.h"
++#include "ship/controller/controldevice/controller/Controller.h"
++#include "ship/controller/controldevice/controller/ControllerStick.h"
+ 
+ static bool isUsingTouchscreenControls = false;
+ static std::atomic<bool> sGamepadBackPressed{false};
+@@ -346,15 +354,89 @@ void Ship::Mobile::ApplyPendingMasterVolume() {
+     }
+ }
+ 
++// OCARINA_GAMEPAD (Ocarina Mobile): configuracoes do controle fisico
++// (sensibilidade/zona morta dos analogicos, inverter camera/mira etc.)
++// mexidas no mini-painel valem na hora. O Java ja persistiu no arquivo
++// de config; aqui a thread da UI enfileira (nome da CVar, valor, float?)
++// e a thread do jogo aplica na memoria do motor — sem isso, gravar so o
++// JSON nao mudaria nada com o jogo aberto e o Save() do fechamento
++// poderia sobrescrever a edicao. Sensibilidade/zona morta dos sticks
++// ficam cacheadas no ControllerStick, entao alem da CVar chamamos
++// SetSensitivity/SetDeadzone do controller da porta 1.
++static std::mutex sPendingGamepadMutex;
++static std::map<std::string, std::pair<double, bool>> sPendingGamepadSettings;
++
++extern "C" JNIEXPORT void JNICALL Java_com_dishii_soh_MainActivity_nativeSetCVarImmediate(JNIEnv* env, jobject,
++                                                                                            jstring name, jdouble value,
++                                                                                            jboolean isFloat) {
++    if (name == nullptr) {
++        return;
++    }
++    const char* chars = env->GetStringUTFChars(name, nullptr);
++    if (chars == nullptr) {
++        env->ExceptionClear();
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lock(sPendingGamepadMutex);
++        sPendingGamepadSettings[chars] = { (double)value, (bool)isFloat };
++    }
++    env->ReleaseStringUTFChars(name, chars);
++}
++
++void Ship::Mobile::ApplyPendingGamepadSettings() {
++    std::map<std::string, std::pair<double, bool>> pending;
++    {
++        std::lock_guard<std::mutex> lock(sPendingGamepadMutex);
++        if (sPendingGamepadSettings.empty()) {
++            return;
++        }
++        pending.swap(sPendingGamepadSettings);
++    }
++    for (const auto& [name, valueAndFloat] : pending) {
++        const auto& [value, isFloat] = valueAndFloat;
++        if (isFloat) {
++            CVarSetFloat(name.c_str(), (float)value);
++        } else {
++            CVarSetInteger(name.c_str(), (int32_t)value);
++        }
++        // Sticks: atualiza o cache do ControllerStick na hora.
++        const bool isLeft = name.find("LeftStick") != std::string::npos;
++        const bool isRight = name.find("RightStick") != std::string::npos;
++        if (!isLeft && !isRight) {
++            continue;
++        }
++        auto context = Ship::Context::GetInstance();
++        if (context == nullptr || context->GetControlDeck() == nullptr) {
++            continue;
++        }
++        auto controller = context->GetControlDeck()->GetControllerByPort(0);
++        if (controller == nullptr) {
++            continue;
++        }
++        auto stick = isLeft ? controller->GetLeftStick() : controller->GetRightStick();
++        if (stick == nullptr) {
++            continue;
++        }
++        if (name.find("SensitivityPercentage") != std::string::npos) {
++            stick->SetSensitivity((uint8_t)value);
++        } else if (name.find("DeadzonePercentage") != std::string::npos) {
++            stick->SetDeadzone((uint8_t)value);
++        }
++    }
++}
++
+ void Ship::Mobile::WaitWhileGearPanelPaused() {
+     while (sGearPanelPaused.load()) {
+         ApplyPendingMasterVolume();
++        ApplyPendingGamepadSettings();
+         if (SDL_QuitRequested()) {
+             break;
+         }
+         SDL_Delay(16);
+     }
+     ApplyPendingMasterVolume();
++    ApplyPendingGamepadSettings();
+ }
+ 
+ #endif
