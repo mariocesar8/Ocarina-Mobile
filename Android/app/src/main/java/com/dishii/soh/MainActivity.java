@@ -131,6 +131,9 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
 
     @Override
     protected void onDestroy() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(inputDeviceListener);
+        }
         // super.onDestroy() (SDLActivity) envia o quit ao motor e
         // espera a thread do jogo terminar.
         super.onDestroy();
@@ -1002,14 +1005,6 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         setItemButtonHeld(false);
         mIsAiming = false;
         super.onPause();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (inputManager != null) {
-            inputManager.unregisterInputDeviceListener(inputDeviceListener);
-        }
-        super.onDestroy();
     }
 
     @Override
