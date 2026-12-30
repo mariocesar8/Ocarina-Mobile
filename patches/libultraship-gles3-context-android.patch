@@ -1,0 +1,18 @@
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index 25e2e74..c121331 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -335,6 +335,13 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+ #endif
+ 
+     if (use_opengl) {
++#if defined(__ANDROID__)
++        // OCARINA_MOBILE_GLES3_CONTEXT: pedir explicitamente OpenGL ES 3.0,
++        // que e o que os shaders/codigo assumem (antes era implicito/driver).
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++#endif
+         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);

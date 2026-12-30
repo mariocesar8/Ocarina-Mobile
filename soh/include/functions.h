@@ -2462,6 +2462,10 @@ void Font_LoadOrderedFontNTSC(Font* font);
 void Interface_RandoRestoreSwordless(void);
 s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW, bool* shouldDraw,
                                  bool* shouldUpdate);
+// Ocarina Mobile: variante com os valores de CVar ja lidos, pra nao buscar
+// configuracao (hash de string) por ator a cada quadro no loop de desenho.
+s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW,
+                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling);
 
 // #region SOH [Rocs Feather]
 void func_80838940(Player* this, LinkAnimationHeader* anim, f32 arg2, PlayState* play, u16 sfxId);

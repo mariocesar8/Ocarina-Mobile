@@ -30,7 +30,7 @@ index db139ac5..2dcb3085 100644
 +std::weak_ptr<Context> Context::mContext;
 +
 +#ifdef __ANDROID__
-+static std::string sAndroidDataRootPath = "/storage/emulated/0/SOH";
++static std::string sAndroidDataRootPath = "/storage/emulated/0/OcarinaMobile";
 +
 +static std::string GetAndroidDataRootPath() {
 +    return sAndroidDataRootPath;

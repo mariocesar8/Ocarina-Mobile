@@ -1,0 +1,97 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index 2b81dd1..1ff811e 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -21,6 +21,9 @@ class Mobile {
+     // OCARINA_TOUCH_CBUTTONS: rotulo contextual do botao A do overlay touch
+     // (valor cru do DoAction do jogo; o Java traduz para texto).
+     static void SetDoActionLabel(int action);
++    // OCARINA_PERF_STATS: FPS/tempo de frame reais do motor para o
++    // painel de desempenho (MainActivity.onFrameStatsFromNative).
++    static void ReportFrameStats(float fps, float frameMs);
+     static bool IsTouchItemButtonPulse();
+     static bool IsTouchItemButtonHeld();
+ #endif
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index a6e9d8a..1276e2d 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -38,6 +38,9 @@
+ #endif
+ 
+ #include "ship/window/gui/Gui.h"
++#ifdef __ANDROID__
++#include "ship/port/mobile/MobileImpl.h" // OCARINA_PERF_STATS
++#endif
+ #ifdef ENABLE_VULKAN
+ #include "fast/Fast3dWindow.h" // OCARINA_MOBILE_VULKAN_BETA
+ #include "fast/interpreter.h"
+@@ -802,6 +805,29 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
+ 
+     SyncFramerateWithTime();
+     SDL_GL_SwapWindow(mWnd);
++#ifdef __ANDROID__
++    // OCARINA_PERF_STATS: conta quadros apresentados e reporta FPS/tempo
++    // de frame reais ao painel de desempenho ~2x por segundo. Este e o
++    // ponto de pacing/apresentacao tambem no caminho Vulkan.
++    {
++        static Uint64 sWindowStart = 0;
++        static int sFrames = 0;
++        Uint64 now = SDL_GetPerformanceCounter();
++        if (sWindowStart == 0) {
++            sWindowStart = now;
++        }
++        sFrames++;
++        double elapsed = (double)(now - sWindowStart) /
++                         (double)SDL_GetPerformanceFrequency();
++        if (elapsed >= 0.5) {
++            float fps = (float)(sFrames / elapsed);
++            float frameMs = fps > 0.0f ? 1000.0f / fps : 0.0f;
++            Ship::Mobile::ReportFrameStats(fps, frameMs);
++            sWindowStart = now;
++            sFrames = 0;
++        }
++    }
++#endif
+ }
+ 
+ void GfxWindowBackendSDL2::SwapBuffersEnd() {
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index 8f262e8..cf48f22 100644
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -263,4 +263,34 @@ void Ship::Mobile::SetDoActionLabel(int action) {
+     sLastDoAction = action;
+ }
+ 
++// OCARINA_PERF_STATS (Ocarina Mobile): reporta FPS/tempo de frame reais
++// (quadros apresentados contados no SwapBuffersBegin) para o painel de
++// desempenho no Java. Chamado no maximo ~2x por segundo.
++void Ship::Mobile::ReportFrameStats(float fps, float frameMs) {
++    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
++    if (env == nullptr) {
++        return;
++    }
++    jobject javaObject = (jobject)SDL_AndroidGetActivity();
++    if (javaObject == nullptr) {
++        return;
++    }
++    jclass javaClass = env->GetObjectClass(javaObject);
++    if (javaClass == nullptr) {
++        env->ExceptionClear();
++        env->DeleteLocalRef(javaObject);
++        return;
++    }
++    jmethodID method = env->GetMethodID(javaClass, "onFrameStatsFromNative", "(FF)V");
++    if (method == nullptr) {
++        env->ExceptionClear();
++        env->DeleteLocalRef(javaClass);
++        env->DeleteLocalRef(javaObject);
++        return;
++    }
++    env->CallVoidMethod(javaObject, method, (jfloat)fps, (jfloat)frameMs);
++    env->DeleteLocalRef(javaClass);
++    env->DeleteLocalRef(javaObject);
++}
++
+ #endif

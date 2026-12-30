@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Environment;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -21,25 +22,130 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Ponte entre a interface Ocarina Mobile e os dados reais do motor SoH.
+ * Ponte entre a interface Ocarina Mobile e os dados reais do motor.
  *
  * - A pasta de dados é a mesma usada pela MainActivity (SharedPreferences
- *   "com.dishii.soh.prefs", chave "dataRootPath", padrão /storage/emulated/0/SOH).
+ *   "com.dishii.soh.prefs", chave "dataRootPath", padrão
+ *   /storage/emulated/0/OcarinaMobile). Instalações antigas usavam a pasta
+ *   "SOH": {@link #resolveDataRoot(Context)} migra essa pasta por rename
+ *   (mesmo volume), preservando saves, mods e configurações, e nunca apaga
+ *   dados. O lado nativo recebe o caminho já resolvido via JNI
+ *   (MainActivity.getDataRootPathFromNative).
  * - As configurações do motor vivem em shipofharkinian.json, no formato
- *   aninhado dos CVars do libultraship: {"CVars":{"gSettings":{...}}}.
- *   É o mesmo arquivo que o menu interno do SoH lê e grava, então as opções
- *   da interface Android têm efeito real no motor na próxima inicialização.
+ *   aninhado dos CVars do motor: {"CVars":{"gSettings":{...}}}. É o mesmo
+ *   arquivo que o menu interno lê e grava, então as opções da interface
+ *   Android têm efeito real no motor na próxima inicialização. O nome do
+ *   arquivo é interno e não pode mudar (o motor o procura por esse nome).
  * - Mods/texture packs são arquivos .o2r dentro da pasta "mods", exatamente
- *   como o sistema de mods do SoH (mod_menu.cpp) espera. Ativar/desativar
- *   atualiza o CVar gSettings.EnabledMods (nomes separados por "|").
+ *   como o sistema de mods do motor espera. Ativar/desativar atualiza o
+ *   CVar gSettings.EnabledMods (nomes separados por "|").
  */
 public final class OcarinaData {
 
+    private static final String TAG = "OcarinaMobile";
+
+    // Nome interno do arquivo de preferências (não é interface; mudar
+    // perderia as preferências já gravadas, incl. o caminho da pasta).
     public static final String PREFS_NAME = "com.dishii.soh.prefs";
     public static final String PREF_DATA_ROOT_PATH = "dataRootPath";
     public static final String PREF_TOUCH_CONTROLS_DISABLED = "touchControlsDisabled";
     public static final String PREF_TOUCH_FACE_BUTTON_LAYOUT = "touchFaceButtonLayout";
     public static final String PREF_TOUCH_LEFT_STICK_FLOATING = "touchLeftStickFloating";
+    public static final String PREF_BACKGROUND_VIDEO_ENABLED = "backgroundVideoEnabled";
+
+    // ------------------------------------------------- Controles (Essencial Hyrule)
+    // Preferências dos controles touchscreen programáticos
+    // (OcarinaTouchControls). As chaves antigas acima continuam existindo:
+    // touchControlsDisabled segue valendo e touchLeftStickFloating é a
+    // origem da migração do modo do analógico (ver getStickMode).
+    /** Tema visual: 0 = Zelda (verde/dourado), 1 = Nintendo 64. */
+    public static final String PREF_CONTROLS_THEME = "ocarinaControlsTheme";
+    public static final int CONTROLS_THEME_ZELDA = 0;
+    public static final int CONTROLS_THEME_N64 = 1;
+    /** Layout personalizado: JSON {id:[xFrac,yFrac,scale]}. Ausente = padrão. */
+    public static final String PREF_LAYOUT_V1 = "ocarinaLayoutV1";
+    /** Tamanho geral dos botões, em % (70–130, padrão 100). */
+    public static final String PREF_CONTROLS_SCALE = "ocarinaControlsScale";
+    /** Opacidade dos botões, em % (40–100, padrão 90). */
+    public static final String PREF_CONTROLS_OPACITY = "ocarinaControlsOpacity";
+    /** Modo do analógico: 0 = flutuante, 1 = fixo, 2 = invisível. */
+    public static final String PREF_STICK_MODE = "ocarinaStickMode";
+    public static final int STICK_MODE_FLOATING = 0;
+    public static final int STICK_MODE_FIXED = 1;
+    public static final int STICK_MODE_INVISIBLE = 2;
+    /** Largura da área do analógico, em % da tela (30–60, padrão 44). */
+    public static final String PREF_STICK_AREA = "ocarinaStickArea";
+    /** Sensibilidade da câmera por arrastar, em % (50–200, padrão 100). */
+    public static final String PREF_CAMERA_SENSITIVITY = "ocarinaCameraSensitivity";
+    /** Inverter o eixo Y da câmera por arrastar. */
+    public static final String PREF_CAMERA_INVERT_Y = "ocarinaCameraInvertY";
+    /** Abrir o editor de layout ao entrar no jogo (consumida na abertura). */
+    public static final String PREF_EDIT_ON_START = "ocarinaEditOnStart";
+    /**
+     * Visibilidade dos controles touch: 0 = automático (oculta com gamepad
+     * físico conectado), 1 = sempre mostrar, 2 = sempre ocultar.
+     * Substitui o antigo botão "ocultar" na tela do jogo.
+     */
+    public static final String PREF_CONTROLS_VISIBILITY = "ocarinaControlsVisibility";
+    public static final int CONTROLS_VISIBILITY_AUTO = 0;
+    public static final int CONTROLS_VISIBILITY_SHOW = 1;
+    public static final int CONTROLS_VISIBILITY_HIDE = 2;
+    /** Painel de desempenho no jogo (FPS/RAM/CPU), padrão desligado. */
+    public static final String PREF_PERF_PANEL = "ocarinaPerfPanel";
+    /** Resumo da última sessão com painel ligado (para o log exportado). */
+    public static final String PREF_PERF_LAST_SESSION = "ocarinaPerfLastSession";
+
+    /**
+     * Modo de visibilidade com migração: quem tinha os controles desligados
+     * (touchControlsDisabled) ou ocultos pelo botão antigo (controlsVisible)
+     * continua sem controles na tela (HIDE); os demais ganham o padrão novo,
+     * AUTOMÁTICO.
+     */
+    public static int getControlsVisibilityMode(Context context) {
+        SharedPreferences prefs = prefs(context);
+        if (prefs.contains(PREF_CONTROLS_VISIBILITY)) {
+            int mode = prefs.getInt(PREF_CONTROLS_VISIBILITY,
+                    CONTROLS_VISIBILITY_AUTO);
+            return mode >= CONTROLS_VISIBILITY_AUTO
+                    && mode <= CONTROLS_VISIBILITY_HIDE
+                    ? mode : CONTROLS_VISIBILITY_AUTO;
+        }
+        int migrated = CONTROLS_VISIBILITY_AUTO;
+        if (prefs.getBoolean(PREF_TOUCH_CONTROLS_DISABLED, false)
+                || prefs.getBoolean("controlsVisible", false)) {
+            migrated = CONTROLS_VISIBILITY_HIDE;
+        }
+        prefs.edit().putInt(PREF_CONTROLS_VISIBILITY, migrated).apply();
+        return migrated;
+    }
+
+    /**
+     * Modo do analógico com migração: se a pref nova ainda não existe mas a
+     * antiga touchLeftStickFloating existe, converte (flutuante -> 0,
+     * fixo -> 1) e grava a nova. Sem nenhuma das duas, padrão flutuante.
+     */
+    public static int getStickMode(Context context) {
+        SharedPreferences prefs = prefs(context);
+        if (prefs.contains(PREF_STICK_MODE)) {
+            int mode = prefs.getInt(PREF_STICK_MODE, STICK_MODE_FLOATING);
+            return mode >= STICK_MODE_FLOATING && mode <= STICK_MODE_INVISIBLE
+                    ? mode : STICK_MODE_FLOATING;
+        }
+        int migrated = STICK_MODE_FLOATING;
+        if (prefs.contains(PREF_TOUCH_LEFT_STICK_FLOATING)) {
+            migrated = prefs.getBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, true)
+                    ? STICK_MODE_FLOATING : STICK_MODE_FIXED;
+        }
+        prefs.edit().putInt(PREF_STICK_MODE, migrated).apply();
+        return migrated;
+    }
+
+    /** Pasta raiz atual dos dados (visível ao usuário). */
+    public static final String DATA_FOLDER_NAME = "OcarinaMobile";
+    /** Pasta raiz das versões antigas; migrada por rename, nunca apagada. */
+    public static final String LEGACY_DATA_FOLDER_NAME = "SOH";
+    /** Vídeo de fundo opcional do launcher, dentro da pasta raiz. */
+    public static final String BACKGROUND_VIDEO_FILE_NAME = "fundo.mp4";
 
     public static final String CONFIG_FILE_NAME = "shipofharkinian.json";
 
@@ -50,12 +156,159 @@ public final class OcarinaData {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    public static File dataRoot(Context context) {
-        String configured = prefs(context).getString(PREF_DATA_ROOT_PATH, null);
-        if (configured != null && !configured.isEmpty()) {
-            return new File(configured);
+    /**
+     * Resolve a pasta de dados, migrando a pasta antiga "SOH" para
+     * "OcarinaMobile" quando aplicável. Lógica única, chamada pelo launcher
+     * e pela MainActivity antes de usar a pasta:
+     *
+     * - Pref ausente ou apontando para ".../SOH" (qualquer volume):
+     *   se "OcarinaMobile" já existe, usa ela sem tocar na antiga;
+     *   se só "SOH" existe, renomeia SOH -> OcarinaMobile (mesmo volume,
+     *   saves/mods/config vão junto); se o rename falhar (ex.: sem
+     *   permissão de armazenamento), continua usando "SOH" e tenta de novo
+     *   na próxima abertura — nenhum dado é apagado;
+     *   se nenhuma existe, cria/usa "OcarinaMobile".
+     * - Pref já apontando para ".../OcarinaMobile" mas a pasta ainda não
+     *   existe e a antiga "SOH" ao lado existe (ex.: pref gravada antes da
+     *   permissão de armazenamento): tenta o mesmo rename; se falhar, volta
+     *   a usar "SOH" até conseguir.
+     * - Pref apontando para qualquer outra pasta (escolha manual do
+     *   usuário): respeitada como está.
+     *
+     * A pref dataRootPath é atualizada conforme o resultado.
+     */
+    public static synchronized File resolveDataRoot(Context context) {
+        SharedPreferences prefs = prefs(context);
+        String configured = prefs.getString(PREF_DATA_ROOT_PATH, null);
+
+        File legacy;
+        File current;
+        if (configured == null || configured.isEmpty()) {
+            File external = Environment.getExternalStorageDirectory();
+            legacy = new File(external, LEGACY_DATA_FOLDER_NAME);
+            current = new File(external, DATA_FOLDER_NAME);
+        } else {
+            File configuredFile = new File(configured);
+            String name = configuredFile.getName();
+            if (LEGACY_DATA_FOLDER_NAME.equals(name)) {
+                legacy = configuredFile;
+                current = new File(configuredFile.getParentFile(), DATA_FOLDER_NAME);
+            } else if (DATA_FOLDER_NAME.equals(name)) {
+                current = configuredFile;
+                legacy = new File(configuredFile.getParentFile(), LEGACY_DATA_FOLDER_NAME);
+                if (current.isDirectory() || !legacy.isDirectory()) {
+                    return current;
+                }
+                // Pasta nova ainda não existe e a antiga tem os dados:
+                // cai para a migração abaixo.
+            } else {
+                return configuredFile;
+            }
         }
-        return new File(Environment.getExternalStorageDirectory(), "SOH");
+
+        File resolved = migrateLegacyFolder(legacy, current);
+        if (!resolved.getAbsolutePath().equals(configured)) {
+            // commit (não apply): a migração precisa sobreviver a um
+            // fechamento imediato do app.
+            prefs.edit().putString(PREF_DATA_ROOT_PATH, resolved.getAbsolutePath()).commit();
+        }
+        return resolved;
+    }
+
+    /**
+     * Aplica a migração SOH -> OcarinaMobile para uma pasta nova conhecida
+     * (ex.: a opção de cartão SD escolhida pelo usuário): se a pasta nova
+     * não existe e a antiga "SOH" ao lado dela existe, renomeia. Devolve a
+     * pasta que deve ser usada (a antiga, se o rename falhar).
+     */
+    public static synchronized File migrateLegacyFolderFor(File currentFolder) {
+        if (currentFolder == null
+                || !DATA_FOLDER_NAME.equals(currentFolder.getName())
+                || currentFolder.isDirectory()) {
+            return currentFolder;
+        }
+        File legacy = new File(currentFolder.getParentFile(), LEGACY_DATA_FOLDER_NAME);
+        if (!legacy.isDirectory()) {
+            return currentFolder;
+        }
+        return migrateLegacyFolder(legacy, currentFolder);
+    }
+
+    private static File migrateLegacyFolder(File legacy, File current) {
+        if (current.isDirectory()) {
+            // Ambas existem (ou só a nova): usa a nova, antiga intocada.
+            return current;
+        }
+        if (legacy.isDirectory()) {
+            if (legacy.renameTo(current)) {
+                Log.i(TAG, "Pasta de dados migrada: " + legacy.getAbsolutePath()
+                        + " -> " + current.getAbsolutePath());
+                return current;
+            }
+            Log.w(TAG, "Não foi possível renomear " + legacy.getAbsolutePath()
+                    + " para " + current.getAbsolutePath()
+                    + "; continuando com a pasta antiga (dados preservados).");
+            return legacy;
+        }
+        // Nenhuma existe: cria/usa a nova (mkdirs pode falhar sem
+        // permissão; quem usa a pasta trata isso como antes).
+        if (!current.exists()) {
+            current.mkdirs();
+        }
+        return current;
+    }
+
+    public static File dataRoot(Context context) {
+        return resolveDataRoot(context);
+    }
+
+    /** Arquivo de vídeo de fundo na pasta raiz (pode não existir). */
+    public static File backgroundVideoFile(Context context) {
+        return new File(dataRoot(context), BACKGROUND_VIDEO_FILE_NAME);
+    }
+
+    /**
+     * ROM detectada na pasta raiz (arquivo .z64/.n64/.v64, ex.: OOT.z64),
+     * ou null se nenhuma. Prefere "OOT.z64" (nome usado na importação).
+     */
+    public static File findRomFile(Context context) {
+        File root = dataRoot(context);
+        File imported = new File(root, "OOT.z64");
+        if (imported.isFile()) {
+            return imported;
+        }
+        File[] files = root.listFiles();
+        if (files == null) {
+            return null;
+        }
+        File found = null;
+        for (File file : files) {
+            String name = file.getName().toLowerCase();
+            if (file.isFile() && (name.endsWith(".z64") || name.endsWith(".n64")
+                    || name.endsWith(".v64"))) {
+                if (found == null
+                        || file.getName().compareToIgnoreCase(found.getName()) < 0) {
+                    found = file;
+                }
+            }
+        }
+        return found;
+    }
+
+    /** Dados do jogo já extraídos (oot.o2r ou oot-mq.o2r na pasta raiz). */
+    public static boolean hasExtractedGameData(Context context) {
+        File root = dataRoot(context);
+        return new File(root, "oot.o2r").isFile()
+                || new File(root, "oot-mq.o2r").isFile();
+    }
+
+    /**
+     * Critério de "pronto para iniciar": dados já extraídos (oot.o2r /
+     * oot-mq.o2r) OU uma ROM presente aguardando a extração, que roda na
+     * abertura do jogo. Sem nenhum dos dois, não está pronto.
+     */
+    public static boolean isGameReady(Context context) {
+        return hasExtractedGameData(context) || findRomFile(context) != null;
     }
 
     public static File modsDir(Context context) {
@@ -144,6 +397,31 @@ public final class OcarinaData {
         return parent.optInt(dottedName.substring(dot + 1), defaultValue);
     }
 
+    public static float getCVarFloat(Context context, String dottedName, float defaultValue) {
+        JSONObject root = readConfig(context);
+        int dot = dottedName.lastIndexOf('.');
+        JSONObject parent = nested(root, "CVars." + dottedName.substring(0, dot), false);
+        if (parent == null) {
+            return defaultValue;
+        }
+        return (float) parent.optDouble(dottedName.substring(dot + 1), defaultValue);
+    }
+
+    public static boolean setCVarFloat(Context context, String dottedName, float value) {
+        JSONObject root = readConfig(context);
+        int dot = dottedName.lastIndexOf('.');
+        JSONObject parent = nested(root, "CVars." + dottedName.substring(0, dot), true);
+        if (parent == null) {
+            return false;
+        }
+        try {
+            parent.put(dottedName.substring(dot + 1), (double) value);
+        } catch (Exception e) {
+            return false;
+        }
+        return writeConfig(context, root);
+    }
+
     public static String getCVarString(Context context, String dottedName, String defaultValue) {
         JSONObject root = readConfig(context);
         int dot = dottedName.lastIndexOf('.');
@@ -182,6 +460,57 @@ public final class OcarinaData {
             return false;
         }
         return writeConfig(context, root);
+    }
+
+    // ------------------------------------------------- Config do motor (JSON)
+    // Além dos CVars, o motor lê chaves de topo do mesmo shipofharkinian.json,
+    // ex.: Window.Backend.Id / Window.Backend.Name (seleção do backend gráfico
+    // em libultraship/src/ship/config/Config.cpp). Os ids espelham o enum
+    // Ship::WindowBackend: 0=DX11, 1=OpenGL, 2=Metal, 3=Vulkan (beta, Ocarina).
+    public static final int BACKEND_OPENGL = 1;
+    public static final int BACKEND_VULKAN_BETA = 3;
+
+    public static int getConfigInt(Context context, String dottedName, int defaultValue) {
+        JSONObject root = readConfig(context);
+        int dot = dottedName.lastIndexOf('.');
+        JSONObject parent = nested(root, dottedName.substring(0, dot), false);
+        if (parent == null) {
+            return defaultValue;
+        }
+        return parent.optInt(dottedName.substring(dot + 1), defaultValue);
+    }
+
+    public static boolean setConfigIntAndString(Context context, String dottedIntName, int intValue,
+                                                String dottedStringName, String stringValue) {
+        JSONObject root = readConfig(context);
+        int dot = dottedIntName.lastIndexOf('.');
+        JSONObject parent = nested(root, dottedIntName.substring(0, dot), true);
+        if (parent == null) {
+            return false;
+        }
+        try {
+            parent.put(dottedIntName.substring(dot + 1), intValue);
+            int sdot = dottedStringName.lastIndexOf('.');
+            JSONObject sparent = nested(root, dottedStringName.substring(0, sdot), true);
+            if (sparent == null) {
+                return false;
+            }
+            sparent.put(dottedStringName.substring(sdot + 1), stringValue);
+        } catch (Exception e) {
+            return false;
+        }
+        return writeConfig(context, root);
+    }
+
+    /** Backend gráfico escolhido no launcher (padrão: OpenGL ES, estável). */
+    public static int getGraphicsBackend(Context context) {
+        return getConfigInt(context, "Window.Backend.Id", BACKEND_OPENGL);
+    }
+
+    public static boolean setGraphicsBackend(Context context, int backendId) {
+        String name = backendId == BACKEND_VULKAN_BETA ? "Vulkan" : "OpenGL";
+        return setConfigIntAndString(context, "Window.Backend.Id", backendId,
+                "Window.Backend.Name", name);
     }
 
     // ------------------------------------------------------------------- Mods

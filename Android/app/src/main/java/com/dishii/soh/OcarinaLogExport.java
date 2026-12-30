@@ -1,0 +1,239 @@
+package com.dishii.soh;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.os.Build;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.Locale;
+
+/**
+ * Exportação de log/debug do Ocarina Mobile (Configurações → Exportar log).
+ *
+ * Gera OcarinaMobile/logs/ocarina-log-AAAAMMDD-HHMMSS.txt com data/hora,
+ * aparelho, Android, versão do app, configurações relevantes e, se houver,
+ * as últimas linhas do log do motor e o resumo de desempenho da última
+ * sessão com o painel ligado. Sem dados pessoais, sem ROM, sem tokens,
+ * sem caminho completo de arquivos do usuário além da pasta do app.
+ */
+public final class OcarinaLogExport {
+
+    private static final int MAX_ENGINE_LOG_LINES = 200;
+
+    private OcarinaLogExport() {
+    }
+
+    /** Gera o arquivo e devolve ele, ou null se não conseguiu gravar. */
+    public static File export(Context context) {
+        try {
+            File logsDir = new File(OcarinaData.dataRoot(context), "logs");
+            if (!logsDir.exists() && !logsDir.mkdirs()) {
+                return null;
+            }
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                    .format(new Date());
+            File out = new File(logsDir, "ocarina-log-" + stamp + ".txt");
+            try (Writer writer = new OutputStreamWriter(
+                    new FileOutputStream(out), StandardCharsets.UTF_8)) {
+                writer.write(buildReport(context));
+            }
+            return out.isFile() ? out : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Intent de compartilhar o log como texto (sem FileProvider: o conteúdo
+     * vai no corpo, então funciona em qualquer app de mensagem/e-mail).
+     */
+    public static Intent shareIntent(Context context, File logFile) {
+        String text = readWholeFile(logFile);
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_SUBJECT,
+                "Log de debug — Ocarina Mobile");
+        intent.putExtra(Intent.EXTRA_TEXT, text);
+        return Intent.createChooser(intent, "Compartilhar log");
+    }
+
+    private static String readWholeFile(File file) {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(file), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        } catch (Exception ignored) {
+        }
+        return sb.toString();
+    }
+
+    private static String buildReport(Context context) {
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append("Ocarina Mobile — log de debug\n");
+        sb.append("Gerado em: ").append(new SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()))
+                .append('\n');
+        sb.append("Aparelho: ").append(Build.MANUFACTURER).append(' ')
+                .append(Build.MODEL).append('\n');
+        sb.append("Android: ").append(Build.VERSION.RELEASE)
+                .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("App: ").append(appVersion(context)).append('\n');
+        sb.append("Núcleos de CPU: ")
+                .append(Runtime.getRuntime().availableProcessors())
+                .append('\n');
+
+        sb.append("\n--- Configurações ---\n");
+        int fps = OcarinaData.getCVarInt(
+                context, "gSettings.InterpolationFPS", 20);
+        boolean match = OcarinaData.getCVarInt(
+                context, "gSettings.MatchRefreshRate", 0) != 0;
+        sb.append("FPS (interpolação): ")
+                .append(match ? "acompanhar a tela" : String.valueOf(fps))
+                .append('\n');
+        int backend = OcarinaData.getGraphicsBackend(context);
+        sb.append("API gráfica: ").append(
+                backend == OcarinaData.BACKEND_VULKAN_BETA
+                        ? "Vulkan (MUITO EXPERIMENTAL)" : "OpenGL ES")
+                .append('\n');
+        sb.append("Resolução interna: ").append(Math.round(
+                OcarinaData.getCVarFloat(
+                        context, "gSettings.InternalResolution", 1.0f) * 100))
+                .append("%\n");
+        sb.append("MSAA: ").append(OcarinaData.getCVarInt(
+                context, "gSettings.MSAAValue", 1)).append('\n');
+        sb.append("VSync: ").append(OcarinaData.getCVarInt(
+                context, "gSettings.VsyncEnabled", 1) != 0
+                ? "ligado" : "desligado").append('\n');
+        sb.append("Volume principal: ").append(OcarinaData.getCVarInt(
+                context, "gSettings.Volume.Master", 100)).append("%\n");
+
+        SharedPreferences prefs = OcarinaData.prefs(context);
+        sb.append("Tema dos controles: ").append(
+                prefs.getInt(OcarinaData.PREF_CONTROLS_THEME,
+                        OcarinaData.CONTROLS_THEME_ZELDA)
+                        == OcarinaData.CONTROLS_THEME_N64
+                        ? "Nintendo 64" : "Zelda").append('\n');
+        sb.append("Analógico: ").append(stickModeName(
+                OcarinaData.getStickMode(context))).append('\n');
+        sb.append("Visibilidade dos controles: ").append(
+                visibilityName(OcarinaData.getControlsVisibilityMode(context)))
+                .append('\n');
+        sb.append("Painel de desempenho: ").append(
+                prefs.getBoolean(OcarinaData.PREF_PERF_PANEL, false)
+                        ? "ligado" : "desligado").append('\n');
+        sb.append("Dados do jogo extraídos: ").append(
+                OcarinaData.hasExtractedGameData(context) ? "sim" : "não")
+                .append('\n');
+        sb.append("Mods ativos: ").append(
+                OcarinaData.enabledMods(context).size()).append('\n');
+
+        String lastSession = prefs.getString(
+                OcarinaData.PREF_PERF_LAST_SESSION, null);
+        sb.append("\n--- Desempenho (última sessão com painel ligado) ---\n");
+        sb.append(lastSession != null && !lastSession.isEmpty()
+                ? lastSession
+                : "Sem dados. Ligue o painel de desempenho em "
+                        + "Configurações → Gráficos, jogue um pouco e "
+                        + "exporte de novo.")
+                .append('\n');
+
+        sb.append("\n--- Log do motor (últimas ")
+                .append(MAX_ENGINE_LOG_LINES).append(" linhas) ---\n");
+        String engineLog = tailEngineLog(context);
+        sb.append(engineLog != null ? engineLog
+                : "Nenhum arquivo de log do motor encontrado na pasta "
+                        + "do app.\n");
+        return sb.toString();
+    }
+
+    private static String appVersion(Context context) {
+        try {
+            PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0);
+            return info.versionName + " (código " + info.versionCode + ")";
+        } catch (Exception e) {
+            return "desconhecida";
+        }
+    }
+
+    private static String stickModeName(int mode) {
+        switch (mode) {
+            case OcarinaData.STICK_MODE_FIXED:
+                return "fixo";
+            case OcarinaData.STICK_MODE_INVISIBLE:
+                return "invisível";
+            default:
+                return "flutuante";
+        }
+    }
+
+    private static String visibilityName(int mode) {
+        switch (mode) {
+            case OcarinaData.CONTROLS_VISIBILITY_SHOW:
+                return "sempre mostrar";
+            case OcarinaData.CONTROLS_VISIBILITY_HIDE:
+                return "sempre ocultar";
+            default:
+                return "automático (oculta com gamepad)";
+        }
+    }
+
+    /**
+     * Últimas linhas do log do motor, se existir um arquivo .log acessível
+     * na pasta de dados (o motor usa spdlog com arquivo rotativo; o nome
+     * exato varia por build, então procuramos o .log mais recente).
+     */
+    private static String tailEngineLog(Context context) {
+        File root = OcarinaData.dataRoot(context);
+        File newest = null;
+        File[] files = root.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (file.isFile()
+                        && file.getName().toLowerCase(Locale.US)
+                                .endsWith(".log")
+                        && (newest == null
+                                || file.lastModified() > newest.lastModified())) {
+                    newest = file;
+                }
+            }
+        }
+        if (newest == null) {
+            return null;
+        }
+        ArrayDeque<String> tail = new ArrayDeque<>();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(newest), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                tail.addLast(line);
+                if (tail.size() > MAX_ENGINE_LOG_LINES) {
+                    tail.removeFirst();
+                }
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append('(').append(newest.getName()).append(")\n");
+        for (String line : tail) {
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
+    }
+}

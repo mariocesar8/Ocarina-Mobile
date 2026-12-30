@@ -117,8 +117,10 @@ set(CMAKE_CXX_FLAGS_DEBUG "-g -ffast-math -DDEBUG")
 set(CMAKE_C_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Android")
-set(CMAKE_C_FLAGS_DEBUG "-g -ffast-math -DDEBUG")
-set(CMAKE_CXX_FLAGS_DEBUG "-g -ffast-math -DDEBUG")
+# Ocarina Mobile: mesmo em build "Debug" do Gradle, o motor nao pode ir em -O0
+# para o aparelho (libultraship/Fast3D e ZAPD ficavam sem otimizacao).
+set(CMAKE_C_FLAGS_DEBUG "-O2 -ffast-math -DNDEBUG")
+set(CMAKE_CXX_FLAGS_DEBUG "-O2 -ffast-math -DNDEBUG")
 set(CMAKE_C_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -ffast-math -DNDEBUG")
 else()
@@ -202,6 +204,53 @@ endif()
 add_subdirectory(libultraship ${CMAKE_BINARY_DIR}/libultraship)
 target_compile_options(libultraship PRIVATE "${WARNING_OVERRIDE}")
 target_compile_definitions(libultraship PUBLIC INCLUDE_MPQ_SUPPORT)
+
+# Ocarina Mobile: backend Vulkan (BETA). Desligado por padrão — OpenGL ES é o
+# caminho estável. Ligar com -DOCARINA_ENABLE_VULKAN=ON compila o backend em
+# ocarina/vulkan/ dentro do target libultraship, define ENABLE_VULKAN (que
+# também ativa a fiação de seleção, patch libultraship-vulkan-beta), compila
+# o imgui_impl_vulkan do ImGui já baixado pelo libultraship (fase 2) e embute
+# o glslang para compilar GLSL 450 -> SPIR-V em runtime (fase 3; os shaders
+# Fast3D são gerados por variante, não dá para pré-compilar todos).
+option(OCARINA_ENABLE_VULKAN "Ocarina Mobile: backend Vulkan beta (experimental)" OFF)
+if(OCARINA_ENABLE_VULKAN)
+    include(FetchContent)
+    # glslang: só as bibliotecas necessárias (glslang + SPIRV + resource
+    # limits), sem executáveis/testes/otimizador (SPIRV-Tools não é buscado).
+    # Tag fixada; confirmar na primeira compilação com Vulkan ligado.
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        glslang
+        GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+        GIT_TAG 14.2.0
+    )
+    FetchContent_MakeAvailable(glslang)
+    target_link_libraries(libultraship PRIVATE glslang SPIRV glslang-default-resource-limits)
+    target_sources(libultraship PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ocarina/vulkan/gfx_vulkan.cpp)
+    target_include_directories(libultraship PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ocarina/vulkan)
+    target_compile_definitions(libultraship PUBLIC ENABLE_VULKAN)
+    FetchContent_GetProperties(ImGui SOURCE_DIR OCARINA_IMGUI_SOURCE_DIR)
+    target_sources(ImGui PRIVATE
+        ${OCARINA_IMGUI_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+        # libvulkan.so do NDK (Vulkan 1.0 a partir da API 24 = minSdk).
+        find_library(OCARINA_VULKAN_LIBRARY vulkan)
+        target_link_libraries(libultraship PUBLIC ${OCARINA_VULKAN_LIBRARY})
+        target_link_libraries(ImGui PUBLIC ${OCARINA_VULKAN_LIBRARY})
+    else()
+        find_package(Vulkan REQUIRED)
+        target_link_libraries(libultraship PUBLIC Vulkan::Vulkan)
+        target_link_libraries(ImGui PUBLIC Vulkan::Vulkan)
+    endif()
+endif()
 add_subdirectory(ZAPDTR/ZAPD ${CMAKE_BINARY_DIR}/ZAPD)
 add_subdirectory(OTRExporter)
 add_subdirectory(soh)

@@ -9,6 +9,9 @@ public class ControllerButtons {
     public static final int BUTTON_LB = 9; // Left Bumper
     public static final int BUTTON_RB = 10; // Right Bumper
     public static final int BUTTON_BACK = 4;
+    // SDL gamepad GUIDE button. No Ocarina Mobile é o botão "Ocarina ♪"
+    // (C-up no mapeamento nativo).
+    public static final int BUTTON_GUIDE = 5;
     public static final int BUTTON_START = 6;
     public static final int BUTTON_DPAD_UP = 11;
     public static final int BUTTON_DPAD_DOWN = 12;

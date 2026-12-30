@@ -1,0 +1,76 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index 1ff811e..363aace 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -24,6 +24,12 @@ class Mobile {
+     // OCARINA_PERF_STATS: FPS/tempo de frame reais do motor para o
+     // painel de desempenho (MainActivity.onFrameStatsFromNative).
+     static void ReportFrameStats(float fps, float frameMs);
++    // OCARINA_GEAR_PANEL: mini-painel da engrenagem do overlay touch.
++    // Pausa o jogo congelando o loop de frames (WaitWhileGearPanelPaused,
++    // chamado no Graph_StartFrame) e aplica o volume principal do slider
++    // na hora (ApplyPendingMasterVolume, na thread do jogo).
++    static void WaitWhileGearPanelPaused();
++    static void ApplyPendingMasterVolume();
+     static bool IsTouchItemButtonPulse();
+     static bool IsTouchItemButtonHeld();
+ #endif
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index cf48f22..6aec01a 100644
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -293,4 +293,54 @@ void Ship::Mobile::ReportFrameStats(float fps, float frameMs) {
+     env->DeleteLocalRef(javaObject);
+ }
+ 
++
++// OCARINA_GEAR_PANEL (Ocarina Mobile): mini-painel da engrenagem.
++// - Pausa: a flag atomica e consultada no Graph_StartFrame (thread do
++//   jogo), que dorme em fatias de 16ms enquanto o painel/editor estiver
++//   aberto. Nao toca no estado do jogo nem injeta Start: se o jogador ja
++//   estava no menu de pausa, fechar o painel nao despausa o jogo. A
++//   thread de audio continua (musica como na tela de pausa, e da para
++//   ouvir o slider de volume). SDL_QuitRequested libera a espera para a
++//   saida nunca travar.
++// - Volume: o slider grava o valor pendente (atomico, thread da UI) e a
++//   thread do jogo aplica com CVarSetInteger no proximo frame (ou dentro
++//   da espera da pausa), o mesmo caminho do slider do menu interno —
++//   efeito imediato, sem escrever arquivo nem esperar reabrir.
++static std::atomic<bool> sGearPanelPaused{false};
++static std::atomic<int> sPendingMasterVolume{-1};
++
++extern "C" JNIEXPORT void JNICALL Java_com_dishii_soh_MainActivity_nativeSetGearPanelPaused(JNIEnv*, jobject,
++                                                                                            jboolean paused) {
++    sGearPanelPaused.store((bool)paused);
++}
++
++extern "C" JNIEXPORT void JNICALL Java_com_dishii_soh_MainActivity_nativeSetMasterVolume(JNIEnv*, jobject,
++                                                                                         jint percent) {
++    if (percent < 0) {
++        percent = 0;
++    }
++    if (percent > 100) {
++        percent = 100;
++    }
++    sPendingMasterVolume.store((int)percent);
++}
++
++void Ship::Mobile::ApplyPendingMasterVolume() {
++    int percent = sPendingMasterVolume.exchange(-1);
++    if (percent >= 0) {
++        CVarSetInteger("gSettings.Volume.Master", percent);
++    }
++}
++
++void Ship::Mobile::WaitWhileGearPanelPaused() {
++    while (sGearPanelPaused.load()) {
++        ApplyPendingMasterVolume();
++        if (SDL_QuitRequested()) {
++            break;
++        }
++        SDL_Delay(16);
++    }
++    ApplyPendingMasterVolume();
++}
++
+ #endif

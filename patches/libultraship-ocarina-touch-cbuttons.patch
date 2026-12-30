@@ -1,0 +1,117 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index 30697a6..2b81dd1 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -18,6 +18,9 @@ class Mobile {
+     static void HandleTouchCamera(float* camX, float* camY);
+     static void SetFreeLookTouchEnabled(bool enabled);
+     static void SetFirstPersonAimingActive(bool active);
++    // OCARINA_TOUCH_CBUTTONS: rotulo contextual do botao A do overlay touch
++    // (valor cru do DoAction do jogo; o Java traduz para texto).
++    static void SetDoActionLabel(int action);
+     static bool IsTouchItemButtonPulse();
+     static bool IsTouchItemButtonHeld();
+ #endif
+diff --git a/src/ship/controller/controldeck/ControlDeck.cpp b/src/ship/controller/controldeck/ControlDeck.cpp
+index b5298b8..2d7c9d4 100644
+--- a/src/ship/controller/controldeck/ControlDeck.cpp
++++ b/src/ship/controller/controldeck/ControlDeck.cpp
+@@ -6,6 +6,10 @@
+ #include "ship/config/ConsoleVariable.h"
+ #include <imgui.h>
+ #include "ship/controller/controldevice/controller/mapping/mouse/WheelHandler.h"
++#ifdef __ANDROID__
++#include "libultraship/libultra/controller.h"
++#include "ship/controller/controldevice/controller/mapping/sdl/SDLButtonToButtonMapping.h"
++#endif
+ 
+ namespace Ship {
+ 
+@@ -38,6 +42,41 @@ void ControlDeck::Init(uint8_t* controllerBits) {
+         mPorts[0]->GetConnectedController()->AddDefaultMappings(PhysicalDeviceType::Mouse);
+         mPorts[0]->GetConnectedController()->AddDefaultMappings(PhysicalDeviceType::SDLGamepad);
+     }
++
++#ifdef __ANDROID__
++    // OCARINA_TOUCH_CBUTTONS (Ocarina Mobile): os botoes de item/ocarina do
++    // overlay touch injetam X/Y/RB/Guide no joystick virtual SDL, entao esses
++    // botoes precisam mapear para os C-buttons. Usuarios existentes ja tem
++    // config salva (HasConfig) e nunca receberiam isso so mudando os defaults,
++    // por isso garantimos os mapeamentos aqui, uma unica vez: so adiciona (e
++    // salva) se ainda nao existir mapeamento com esse id. Um controle fisico
++    // ganha os mesmos botoes de item. O mapeamento right-stick -> C-buttons
++    // NAO e removido (controle fisico preservado); o touch e que nao injeta
++    // mais RX/RY, que era a causa de arrastar a camera abrir foco/item.
++    if (auto controller = mPorts[0]->GetConnectedController(); controller != nullptr) {
++        const struct {
++            CONTROLLERBUTTONS_T bitmask;
++            SDL_GameControllerButton sdlButton;
++        } kTouchCButtons[] = {
++            { BTN_CLEFT, SDL_CONTROLLER_BUTTON_X },
++            { BTN_CDOWN, SDL_CONTROLLER_BUTTON_Y },
++            { BTN_CRIGHT, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
++            { BTN_CUP, SDL_CONTROLLER_BUTTON_GUIDE },
++        };
++        for (const auto& cButton : kTouchCButtons) {
++            auto button = controller->GetButtonByBitmask(cButton.bitmask);
++            if (button == nullptr) {
++                continue;
++            }
++            auto mapping = std::make_shared<SDLButtonToButtonMapping>(0, cButton.bitmask, cButton.sdlButton);
++            if (button->GetButtonMappingById(mapping->GetButtonMappingId()) == nullptr) {
++                button->AddButtonMapping(mapping);
++                mapping->SaveToConfig();
++                button->SaveButtonMappingIdsToConfig();
++            }
++        }
++    }
++#endif
+ }
+ 
+ bool ControlDeck::ProcessKeyboardEvent(KbEventType eventType, KbScancode scancode) {
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index 18d3e61..8f262e8 100644
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -226,4 +226,41 @@ void Ship::Mobile::SetFirstPersonAimingActive(bool active) {
+     env->CallVoidMethod(javaObject, method, (jboolean)active);
+ }
+ 
++// OCARINA_TOUCH_CBUTTONS (Ocarina Mobile): avisa o overlay touch qual e a
++// acao contextual atual do botao A (hook OnSetDoAction do jogo) para o Java
++// mostrar o rotulo certo ("Abrir", "Falar", ...). Cache do ultimo valor
++// enviado para nao spammar JNI; so grava o cache apos a chamada dar certo,
++// para tentar de novo se o Java ainda nao estiver pronto.
++void Ship::Mobile::SetDoActionLabel(int action) {
++    static int sLastDoAction = -1;
++    if (action == sLastDoAction) {
++        return;
++    }
++    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
++    if (env == nullptr) {
++        return;
++    }
++    jobject javaObject = (jobject)SDL_AndroidGetActivity();
++    if (javaObject == nullptr) {
++        return;
++    }
++    jclass javaClass = env->GetObjectClass(javaObject);
++    if (javaClass == nullptr) {
++        env->ExceptionClear();
++        env->DeleteLocalRef(javaObject);
++        return;
++    }
++    jmethodID method = env->GetMethodID(javaClass, "setActionLabelFromNative", "(I)V");
++    if (method == nullptr) {
++        env->ExceptionClear();
++        env->DeleteLocalRef(javaClass);
++        env->DeleteLocalRef(javaObject);
++        return;
++    }
++    env->CallVoidMethod(javaObject, method, (jint)action);
++    env->DeleteLocalRef(javaClass);
++    env->DeleteLocalRef(javaObject);
++    sLastDoAction = action;
++}
++
+ #endif
