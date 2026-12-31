@@ -9,6 +9,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.SystemClock;
@@ -129,6 +130,7 @@ public class OcarinaTouchControls extends FrameLayout {
 
     private static final long MIRA_HOLD_MS = 300;
     private static final float STICK_RADIUS_DP = 51f;
+    private static final float STICK_KNOB_DP = 46f;
     private static final float STICK_DEADZONE = 0.08f;
     private static final String STICK_ID = "stick";
 
@@ -640,6 +642,12 @@ public class OcarinaTouchControls extends FrameLayout {
         // Analógico (base + knob), atrás dos botões.
         stickView = new FrameLayout(context);
         stickView.setClickable(false);
+        // O knob anda até a borda da base e metade dele fica para fora
+        // do círculo: sem desligar o clip, o Android cortava o knob em
+        // linha reta ao arrastar para o lado (parecia limitado por uma
+        // borda invisível). Só o contêiner do analógico é liberado.
+        stickView.setClipChildren(false);
+        stickView.setClipToPadding(false);
         stickKnob = new View(context);
         stickKnob.setClickable(false);
         FrameLayout.LayoutParams knobParams = new FrameLayout.LayoutParams(0, 0);
@@ -885,28 +893,73 @@ public class OcarinaTouchControls extends FrameLayout {
         return dp(STICK_RADIUS_DP) * globalScale * stickScale;
     }
 
+    private float stickKnobRadiusPx() {
+        return dp(STICK_KNOB_DP / 2f) * globalScale * stickScale;
+    }
+
+    /**
+     * Distância máxima do centro do analógico até a ponta do knob com
+     * ele todo para um lado (curso = raio da base, mais o raio do
+     * knob). É a margem que o centro precisa guardar de cada borda da
+     * tela para base E knob aparecerem completos, sem corte.
+     */
+    private float stickExtentPx() {
+        return stickRadiusPx() + stickKnobRadiusPx();
+    }
+
+    /** Centro do analógico limitado para ele caber inteiro na tela. */
+    private float clampStickCenter(float value, int size) {
+        float extent = stickExtentPx();
+        if (size <= 0 || extent * 2f >= size) {
+            return size / 2f;
+        }
+        return clamp(value, extent, size - extent);
+    }
+
+    private float stickLayoutCenterX() {
+        return clampStickCenter(stickXFrac * getWidth(), getWidth());
+    }
+
+    private float stickLayoutCenterY() {
+        return clampStickCenter(stickYFrac * getHeight(), getHeight());
+    }
+
     private void layoutStick() {
         int width = getWidth();
         int height = getHeight();
         if (width <= 0 || height <= 0) {
             return;
         }
-        float radius = stickRadiusPx();
-        int diameter = Math.round(radius * 2f);
+        // O contêiner é maior que a base: sobra o raio do knob de cada
+        // lado, para o knob em curso máximo continuar DENTRO da caixa
+        // (antes a caixa era só o diâmetro da base e o knob, que passa
+        // dela, era cortado pelo clip). A base desenhada continua com
+        // o mesmo tamanho/posição: o fundo ganha inset do raio do knob
+        // (ver refreshStickVisual).
+        float extent = stickExtentPx();
+        int diameter = Math.round(extent * 2f);
         stickView.setLayoutParams(new FrameLayout.LayoutParams(diameter, diameter));
         float centerX;
         float centerY;
         if (stickMode == OcarinaData.STICK_MODE_FLOATING
                 && stickPointerId != MotionEvent.INVALID_POINTER_ID && !editMode) {
-            centerX = stickOriginX;
-            centerY = stickOriginY;
+            // Base nasce onde o dedo tocou, mas empurrada para dentro o
+            // bastante para aparecer inteira (base + knob) mesmo
+            // tocando encostado na borda. A origem do eixo continua
+            // sendo o ponto do toque (startStick/updateStick), então
+            // não nasce já defletido nem muda a sensibilidade.
+            centerX = clampStickCenter(stickOriginX, width);
+            centerY = clampStickCenter(stickOriginY, height);
         } else {
-            centerX = stickXFrac * width;
-            centerY = stickYFrac * height;
+            // Fixo, invisível (oculto) e fantasma do editor: centro do
+            // layout, também limitado para caber inteiro na tela mesmo
+            // com posição salva encostada na borda ou escala grande.
+            centerX = stickLayoutCenterX();
+            centerY = stickLayoutCenterY();
         }
-        stickView.setX(centerX - radius);
-        stickView.setY(centerY - radius);
-        int knobSize = Math.round(dp(46) * globalScale * stickScale);
+        stickView.setX(centerX - extent);
+        stickView.setY(centerY - extent);
+        int knobSize = Math.round(dp(STICK_KNOB_DP) * globalScale * stickScale);
         FrameLayout.LayoutParams knobParams =
                 new FrameLayout.LayoutParams(knobSize, knobSize);
         knobParams.gravity = Gravity.CENTER;
@@ -1000,8 +1053,11 @@ public class OcarinaTouchControls extends FrameLayout {
         int stroke = n64 ? Color.argb(200, 200, 204, 212)
                 : Color.argb(200, 232, 196, 106);
         boolean selected = editMode && STICK_ID.equals(selectedId);
-        stickView.setBackground(glassOval(baseTop, baseBottom,
-                selected ? Color.WHITE : stroke, selected ? 3f : 1.5f));
+        // Inset = raio do knob: compensa o contêiner maior e a base
+        // fica exatamente do tamanho de antes.
+        stickView.setBackground(new InsetDrawable(glassOval(baseTop, baseBottom,
+                selected ? Color.WHITE : stroke, selected ? 3f : 1.5f),
+                Math.round(stickKnobRadiusPx())));
         int knobTop = n64 ? Color.argb(220, 170, 176, 188)
                 : Color.argb(220, 246, 226, 170);
         int knobBottom = n64 ? Color.argb(230, 100, 106, 118)
@@ -1322,8 +1378,10 @@ public class OcarinaTouchControls extends FrameLayout {
     }
 
     private boolean hitStick(float x, float y) {
-        float dx = x - stickXFrac * getWidth();
-        float dy = y - stickYFrac * getHeight();
+        // Centro VISÍVEL (limitado à tela), igual ao desenhado: posição
+        // salva encostada na borda continua tocável onde aparece.
+        float dx = x - stickLayoutCenterX();
+        float dy = y - stickLayoutCenterY();
         float hitRadius = stickRadiusPx() * 1.12f;
         return dx * dx + dy * dy <= hitRadius * hitRadius;
     }
@@ -1519,8 +1577,13 @@ public class OcarinaTouchControls extends FrameLayout {
                 float xFrac = clamp(x / Math.max(1, getWidth()), 0.01f, 0.99f);
                 float yFrac = clamp(y / Math.max(1, getHeight()), 0.01f, 0.99f);
                 if (STICK_ID.equals(pointer.id)) {
-                    stickXFrac = xFrac;
-                    stickYFrac = yFrac;
+                    // Só o analógico: no editor ele para na margem em que
+                    // ainda aparece inteiro (base + knob), em vez de
+                    // poder ser arrastado para fora da tela.
+                    stickXFrac = clampStickCenter(x, getWidth())
+                            / Math.max(1, getWidth());
+                    stickYFrac = clampStickCenter(y, getHeight())
+                            / Math.max(1, getHeight());
                 } else {
                     BtnView button = buttonsById.get(pointer.id);
                     if (button != null) {
@@ -1644,9 +1707,10 @@ public class OcarinaTouchControls extends FrameLayout {
     private void startStick(int pointerId, float x, float y) {
         stickPointerId = pointerId;
         if (stickMode == OcarinaData.STICK_MODE_FIXED) {
-            // Centro fixo na posição do layout.
-            stickOriginX = stickXFrac * getWidth();
-            stickOriginY = stickYFrac * getHeight();
+            // Centro fixo na posição do layout (limitado à tela, igual
+            // ao centro desenhado, para o knob não nascer deslocado).
+            stickOriginX = stickLayoutCenterX();
+            stickOriginY = stickLayoutCenterY();
         } else {
             // Flutuante e invisível: origem onde o dedo tocou.
             stickOriginX = x;

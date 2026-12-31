@@ -23,18 +23,17 @@ index 8d84534..0dd9006 100644
 +#ifdef __ANDROID__
 +#include "ship/port/mobile/MobileImpl.h" // OCARINA_PERF_STATS
 +#endif
- #ifdef ENABLE_VULKAN
- #include "fast/Fast3dWindow.h" // OCARINA_MOBILE_VULKAN_BETA
- #include "fast/interpreter.h"
-@@ -811,6 +814,30 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+ 
+ #ifdef _WIN32
+ #include <WTypesbase.h>
+@@ -708,6 +711,29 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
  }
  
  void GfxWindowBackendSDL2::SwapBuffersBegin() {
 +#ifdef __ANDROID__
 +    // OCARINA_PERF_STATS: conta quadros apresentados e reporta FPS/tempo
 +    // de frame reais ao painel de desempenho ~2x por segundo. Contado na
-+    // entrada, antes do retorno antecipado do caminho Vulkan, para o
-+    // painel funcionar nos dois backends.
++    // entrada, para o painel funcionar.
 +    {
 +        static Uint64 sWindowStart = 0;
 +        static int sFrames = 0;
@@ -54,9 +53,9 @@ index 8d84534..0dd9006 100644
 +        }
 +    }
 +#endif
- #ifdef ENABLE_VULKAN
-     if (IsVulkanBackend()) {
-         // OCARINA_MOBILE_VULKAN_BETA: present e da swapchain do backend de
+     bool nextVsyncEnabled = Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1);
+ 
+     if (mVsyncEnabled != nextVsyncEnabled) {
 diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
 index 1cd7663..b4421ec 100644
 --- a/src/ship/port/mobile/MobileImpl.cpp

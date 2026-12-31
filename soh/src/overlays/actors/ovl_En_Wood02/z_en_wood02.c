@@ -102,14 +102,14 @@ static f32 sSpawnSin;
 // Ocarina Mobile: as CVars de distancia chegam ja lidas de
 // EnWood02_SpawnOffspring (uma leitura por arvore-mae, nao 2 por checagem
 // x 5 checagens por quadro).
-s32 EnWood02_SpawnZoneCheck(EnWood02* this, PlayState* play, Vec3f* pos, s32 drawDistanceMultiplier,
+s32 EnWood02_SpawnZoneCheck(EnWood02* this, PlayState* play, Vec3f* pos, f32 drawDistanceMultiplier,
                             s32 widescreenCulling, s32 excludeGlitchActors) {
     f32 phi_f12;
 
     SkinMatrix_Vec3fMtxFMultXYZW(&play->viewProjectionMtxF, pos, &this->actor.projectedPos, &this->actor.projectedW);
 
     // #region SOH [Enhancement] Use the extended culling calculation
-    if (drawDistanceMultiplier > 1 || widescreenCulling) {
+    if (drawDistanceMultiplier > 1.001f || widescreenCulling) {
         bool shipShouldDraw = false;
         bool shipShouldUpdate = false;
         return Ship_CalcShouldDrawAndUpdateEx(play, &this->actor, &this->actor.projectedPos, this->actor.projectedW,
@@ -143,16 +143,18 @@ void EnWood02_SpawnOffspring(EnWood02* this, PlayState* play) {
     // para todas as arvores-mae (cada leitura e busca por hash de string;
     // a opcao so muda no launcher, vale na proxima abertura).
     static u32 sCachedFrame = 0xFFFFFFFF;
-    static s32 sCachedDrawDistance = 1;
+    static f32 sCachedDrawDistance = 1.0f;
     static s32 sCachedWidescreen = 0;
     static s32 sCachedExcludeGlitch = 0;
     if (sCachedFrame != play->gameplayFrames) {
         sCachedFrame = play->gameplayFrames;
-        sCachedDrawDistance = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+        sCachedDrawDistance = OcarinaEffectiveDrawDistanceMultiplier(
+            CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+            CVarGetInteger(CVAR_ENHANCEMENT("DynamicRenderDistance"), 0));
         sCachedWidescreen = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
         sCachedExcludeGlitch = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
     }
-    s32 drawDistanceMultiplier = sCachedDrawDistance;
+    f32 drawDistanceMultiplier = sCachedDrawDistance;
     s32 widescreenCulling = sCachedWidescreen;
     s32 excludeGlitchActors = sCachedExcludeGlitch;
 

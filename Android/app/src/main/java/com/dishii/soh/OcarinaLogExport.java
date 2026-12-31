@@ -106,11 +106,8 @@ public final class OcarinaLogExport {
         sb.append("FPS (interpolação): ")
                 .append(match ? "acompanhar a tela" : String.valueOf(fps))
                 .append('\n');
-        int backend = OcarinaData.getGraphicsBackend(context);
-        sb.append("API gráfica: ").append(
-                backend == OcarinaData.BACKEND_VULKAN_BETA
-                        ? "Vulkan (MUITO EXPERIMENTAL)" : "OpenGL ES")
-                .append('\n');
+        sb.append("API gráfica: OpenGL ES
+");
         sb.append("Resolução interna: ").append(Math.round(
                 OcarinaData.getCVarFloat(
                         context, "gSettings.InternalResolution", 1.0f) * 100))
@@ -166,13 +163,6 @@ public final class OcarinaLogExport {
                         + "exporte de novo.")
                 .append('\n');
 
-        String vulkanStatus = readSmallFile(
-                new File(OcarinaData.dataRoot(context),
-                        "vulkan_status.txt"));
-        if (vulkanStatus != null && !vulkanStatus.isEmpty()) {
-            sb.append("\n--- Última tentativa Vulkan ---\n")
-                    .append(vulkanStatus.trim()).append('\n');
-        }
 
         sb.append("\n--- Log do motor (últimas ")
                 .append(MAX_ENGINE_LOG_LINES).append(" linhas) ---\n");

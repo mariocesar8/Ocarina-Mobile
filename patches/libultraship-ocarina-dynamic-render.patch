@@ -1,0 +1,94 @@
+--- a/src/ship/port/mobile/MobileImpl.cpp
++++ b/src/ship/port/mobile/MobileImpl.cpp
+@@ -337,6 +337,91 @@
+     }
+ }
+ 
++// OCARINA_DYNAMIC_RENDER (Ocarina Mobile): renderizacao dinamica.
++// Com a opcao ligada no launcher (gEnhancements.DynamicRenderDistance)
++// e distancia aumentada escolhida (2x/3x/5x), slowdown sustentado
++// (velocidade real da simulacao abaixo de 90% por pelo menos 1s, a
++// mesma medida do painel) baixa o multiplicador efetivo suavemente
++// ate 1 (Original) em ~1,5s, segura 30s no Original e restaura a
++// escolha do usuario suavemente em ~2,5s. Sem corte seco: o
++// multiplicador e float e os atores da borda entram/saem aos poucos.
++// A escolha do usuario nunca e alterada; so o multiplicador efetivo
++// devolvido ao jogo (z_actor e overlays de arvores/grupos). Chamado
++// varias vezes por quadro: o avanco e pelo relogio, nao por chamada.
++extern "C" float OcarinaEffectiveDrawDistanceMultiplier(int userMultiplier,
++                                                        int dynamicEnabled) {
++    static float sEffective = -1.0f;   // multiplicador efetivo atual
++    static double sLastCall = 0.0;     // relogio da ultima chamada
++    static double sSlowSince = -1.0;   // desde quando esta lento
++    static double sHoldUntil = 0.0;    // fim dos 30s no Original
++    static int sState = 0;             // 0 normal, 1 baixando, 2 segurando, 3 voltando
++
++    float user = userMultiplier < 1 ? 1.0f : (float)userMultiplier;
++    double now = (double)SDL_GetPerformanceCounter() /
++                 (double)SDL_GetPerformanceFrequency();
++    double dt = sLastCall > 0.0 ? now - sLastCall : 0.0;
++    if (dt < 0.0 || dt > 0.25) {
++        dt = 0.0; // pausa/segundo plano: nao avanca de uma vez
++    }
++    sLastCall = now;
++
++    if (!dynamicEnabled || user <= 1.0f) {
++        sState = 0;
++        sSlowSince = -1.0;
++        sEffective = user;
++        return user;
++    }
++    if (sEffective < 0.0f) {
++        sEffective = user;
++    }
++
++    switch (sState) {
++        case 0: { // normal: vigia a velocidade
++            sEffective = user;
++            bool slow = sGameSpeedPercent >= 0.0f && sGameSpeedPercent < 90.0f;
++            if (!slow) {
++                sSlowSince = -1.0;
++            } else if (sSlowSince < 0.0) {
++                sSlowSince = now;
++            } else if (now - sSlowSince >= 1.0) {
++                sState = 1;
++                sSlowSince = -1.0;
++            }
++            break;
++        }
++        case 1: { // baixando suave ate o Original (~1,5s)
++            sEffective -= (user - 1.0f) * (float)(dt / 1.5);
++            if (sEffective <= 1.0f) {
++                sEffective = 1.0f;
++                sHoldUntil = now + 30.0;
++                sState = 2;
++            }
++            break;
++        }
++        case 2: { // 30s no Original
++            sEffective = 1.0f;
++            if (now >= sHoldUntil) {
++                sState = 3;
++            }
++            break;
++        }
++        default: { // voltando suave pra escolha do usuario (~2,5s)
++            sEffective += (user - 1.0f) * (float)(dt / 2.5);
++            if (sEffective >= user) {
++                sEffective = user;
++                sState = 0;
++            }
++            break;
++        }
++    }
++    if (sEffective < 1.0f) {
++        sEffective = 1.0f;
++    } else if (sEffective > user) {
++        sEffective = user;
++    }
++    return sEffective;
++}
++
+ // OCARINA_PERF_STATS (Ocarina Mobile): reporta FPS/tempo de frame reais
+ // (quadros apresentados contados no SwapBuffersBegin) e a velocidade
+ // da simulacao (OCARINA_GAME_SPEED) para o painel de desempenho no

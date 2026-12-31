@@ -25,7 +25,7 @@ import java.util.Locale;
  *
  * - FPS e tempo de frame REAIS do motor: o lado nativo conta os quadros
  *   apresentados (SwapBuffersBegin do backend SDL, que também faz o
- *   pacing da Vulkan) e reporta a cada ~500ms via
+ *   pacing) e reporta a cada ~500ms via
  *   MainActivity.onFrameStatsFromNative. Não é a taxa da tela.
  * - Velocidade do jogo em %: o lado nativo soma o avanço de tempo de
  *   cada frame de lógica (1/20s na gameplay, 1/60s em menus) e divide
@@ -252,12 +252,10 @@ public class OcarinaPerfPanel extends TextView {
         }
         sb.append("  (").append(cpuCores).append(" núcleos)");
 
-        int backend = OcarinaData.getGraphicsBackend(getContext());
         float internalRes = OcarinaData.getCVarFloat(
                 getContext(), "gSettings.InternalResolution", 1.0f);
         sb.append('\n')
-                .append(backend == OcarinaData.BACKEND_VULKAN_BETA
-                        ? "Vulkan (experimental)" : "OpenGL ES")
+                .append("OpenGL ES")
                 .append("  res ").append(Math.round(internalRes * 100))
                 .append('%');
         setText(sb.toString());

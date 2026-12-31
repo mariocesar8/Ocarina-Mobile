@@ -2,14 +2,7 @@ def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY');
 def buildAsApplication = !buildAsLibrary
 def androidAppVersionName = "1.0.0"
 def sohConfigFile = (project.findProperty('sohConfigFile') ?: "shipofharkinian.json").toString()
-// Ocarina Mobile: um aplicativo so, OpenGL ES (padrao estavel) e Vulkan
-// (MUITO EXPERIMENTAL) juntos no mesmo APK; a escolha e do usuario no
-// launcher (Configuracoes > Graficos), com fallback para OpenGL ES se a
-// Vulkan falhar. Por isso a Vulkan compila sempre junto (ON por padrao).
-def ocarinaVulkan = (project.findProperty('ocarinaVulkan') ?: 'ON').toString().trim().toUpperCase()
-if (!(ocarinaVulkan in ['ON', 'OFF'])) {
-    throw new GradleException("ocarinaVulkan deve ser ON ou OFF (recebido: ${ocarinaVulkan})")
-}
+// Ocarina Mobile: somente OpenGL ES.
 // Ocarina Mobile: ccache opcional para acelerar recompilacoes no CI.
 // Ligado pelo workflow (-PocarinaCcache=ON); desligado por padrao, entao
 // build local sem ccache instalado continua igual. O ccache e seguro por
@@ -79,7 +72,7 @@ android {
                     // Ocarina Mobile: o APK debug precisa do motor otimizado.
                     // Sem isto, o AGP usa CMAKE_BUILD_TYPE=Debug e libultraship/ZAPD/SDL
                     // compilam em -O0 (sem otimizacao), derrubando FPS e extracao.
-                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}", *ccacheArgs
+                    arguments "-DCMAKE_BUILD_TYPE=Release", "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", *ccacheArgs
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -92,7 +85,7 @@ android {
             signingConfig signingConfigs.release
             externalNativeBuild {
                 cmake {
-                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", "-DOCARINA_ENABLE_VULKAN=${ocarinaVulkan}", *ccacheArgs
+                    arguments "-DSDL_SHARED=ON", "-DANDROID_STL=c++_static", "-DHAVE_LD_VERSION_SCRIPT=OFF",'-DUSE_OPENGLES=ON', "-DBUILD_REMOTE_CONTROL=1", "-DANDROID_APP_VERSION_NAME=${androidAppVersionName}", "-DSOH_CONFIG_FILENAME=${sohConfigFile}", *ccacheArgs
                     abiFilters 'arm64-v8a'
                 }
             }
@@ -195,18 +188,6 @@ tasks.register("applyLibultrashipAndroidPatch") {
             }
         }
 
-        // Ocarina Mobile: fiacao da opcao Vulkan BETA (enum/selecao/fallback
-        // OpenGL + janela SDL Vulkan). O backend em si vive em ocarina/vulkan/
-        // e so compila com -DOCARINA_ENABLE_VULKAN=ON; sem isso, escolher
-        // Vulkan no launcher cai no OpenGL ES com log, nunca tela preta.
-        def windowFile = file("${libultrashipDir}/include/ship/window/Window.h")
-        if (!windowFile.text.contains("OCARINA_MOBILE_VULKAN_BETA")) {
-            exec {
-                workingDir libultrashipDir
-                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
-                        "../patches/libultraship-vulkan-beta.patch"
-            }
-        }
 
         // Ocarina Mobile: botoes de item/ocarina do overlay touch (X/Y/RB/Guide
         // do joystick virtual) mapeados para os C-buttons, inclusive para quem
@@ -275,6 +256,18 @@ tasks.register("applyLibultrashipAndroidPatch") {
                         "../patches/libultraship-ocarina-game-speed.patch"
             }
         }
+        // Ocarina Mobile: renderizacao dinamica (slowdown sustentado
+        // baixa a distancia pra Original por 30s e restaura a escolha
+        // do usuario, suave). Precisa vir depois do game-speed (usa a
+        // velocidade real da simulacao medida la). Marcador unico:
+        // OCARINA_DYNAMIC_RENDER.
+        if (!mobileFile.text.contains("OCARINA_DYNAMIC_RENDER")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-dynamic-render.patch"
+            }
+        }
         // Ocarina Mobile: sem textura mascarada/blended registrada (o
         // caso normal; so existe em momentos como a lava do King
         // Dodongo), o interpretador pula a copia do caminho da textura
@@ -285,6 +278,20 @@ tasks.register("applyLibultrashipAndroidPatch") {
                 workingDir libultrashipDir
                 commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
                         "../patches/libultraship-ocarina-masked-texture-fastpath.patch"
+            }
+        }
+        // Ocarina Mobile: otimizacao OpenGL ES sem mudar o visual
+        // (lotes de 2048 triangulos, caches de uniforms/sampler,
+        // profundidade sem stencil no ES, FXAA sem glGet* por quadro
+        // e correcao do VBO/textura desligados pelo passe FXAA).
+        // Precisa vir por ultimo (interpreter.cpp e gfx_opengl.cpp ja
+        // alterados pelos patches anteriores). Marcador unico:
+        // OCARINA_GL_PERF nao aparece em nenhum outro patch/comentario.
+        if (!interpreterFile.text.contains("OCARINA_GL_PERF")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-gl-perf.patch"
             }
         }
     }

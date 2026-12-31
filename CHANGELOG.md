@@ -21,11 +21,8 @@ Ship of Harkinian.
   Arrastar da borda mostra as barras por instantes e elas somem
   sozinhas. Telas do próprio Android (permissão, seletor de arquivo)
   podem mostrar as barras enquanto estão abertas.
-- **Vulkan e OpenGL juntos no mesmo aplicativo**: um aplicativo só,
-  sem versão separada. A escolha é nas Configurações → Gráficos:
-  OpenGL ES é o padrão estável e a Vulkan é MUITO EXPERIMENTAL — se
-  ela falhar no aparelho, o jogo volta sozinho para o OpenGL ES, sem
-  tela preta.
+- **Somente OpenGL ES otimizado**, com presets gráficos Leve,
+  Normal, Alto e Ultra em Configurações → Gráficos.
 - **Música ambiente original embutida**: toca só no menu do
   launcher, em loop com fade no final e ao reiniciar, bem baixinha
   (15% do volume original, fixo). Em Configurações → Volume tem só o
@@ -52,9 +49,6 @@ Ship of Harkinian.
 ### Avisos honestos
 
 - Sem ROM incluída: cada pessoa fornece seus próprios arquivos de jogo.
-- A Vulkan é muito experimental e só o teste em aparelho confirma
-  como ela se comporta em cada celular; o OpenGL ES continua o
-  padrão estável.
 
 ## 0.2.0-beta — segunda beta (2026-12-30)
 

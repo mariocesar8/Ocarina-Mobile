@@ -3019,7 +3019,7 @@ s32 func_800314D4(PlayState* play, Actor* actor, Vec3f* arg2, f32 arg3) {
 // #region SOH [Enhancements] Allows us to increase the draw and update distance independently,
 // mostly a modified version of the function above and additional tweaks for some specfic actors
 s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW,
-                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling,
+                                   bool* shouldDraw, bool* shouldUpdate, f32 multiplier, s32 widescreenCulling,
                                    s32 excludeGlitchActors) {
     f32 clampedProjectedW;
 
@@ -3036,7 +3036,7 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
         return false;
     }
 
-    multiplier = MAX(multiplier, 1);
+    multiplier = MAX(multiplier, 1.0f);
 
     // Some actors have a really short forward value, so we need to add to it before the multiplier to increase the
     // final strength of the forward culling
@@ -3131,8 +3131,10 @@ s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* project
 
 s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW, bool* shouldDraw,
                                  bool* shouldUpdate) {
-    return Ship_CalcShouldDrawAndUpdateEx(play, actor, projectedPos, projectedW, shouldDraw, shouldUpdate,
-                                          CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+    return Ship_CalcShouldDrawAndUpdateEx(
+        play, actor, projectedPos, projectedW, shouldDraw, shouldUpdate,
+        OcarinaEffectiveDrawDistanceMultiplier(CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+                                               CVarGetInteger(CVAR_ENHANCEMENT("DynamicRenderDistance"), 0)),
                                           CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0),
                                           CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0));
 }
@@ -3149,7 +3151,11 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
     // Ocarina Mobile: ler as CVars de distancia uma vez por quadro, nao
     // por ator (cada leitura e uma busca por hash de string; com distancia
     // aumentada sao centenas de atores x varias buscas x 60-120 quadros/s).
-    s32 drawDistanceMultiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+    // Renderizacao dinamica: o multiplicador efetivo pode estar entre
+    // 1 (Original) e a escolha do usuario, baixando/restaurando suave.
+    f32 drawDistanceMultiplier = OcarinaEffectiveDrawDistanceMultiplier(
+        CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+        CVarGetInteger(CVAR_ENHANCEMENT("DynamicRenderDistance"), 0));
     s32 widescreenCulling = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
     s32 excludeGlitchActors = CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0);
 
@@ -3187,7 +3193,7 @@ void func_800315AC(PlayState* play, ActorContext* actorCtx) {
             bool shipShouldDraw = false;
             bool shipShouldUpdate = false;
             if ((HREG(64) != 1) || ((HREG(65) != -1) && (HREG(65) != HREG(66))) || (HREG(70) == 0)) {
-                if (drawDistanceMultiplier > 1 || widescreenCulling) {
+                if (drawDistanceMultiplier > 1.001f || widescreenCulling) {
                     Ship_CalcShouldDrawAndUpdateEx(play, actor, &actor->projectedPos, actor->projectedW,
                                                    &shipShouldDraw, &shipShouldUpdate, drawDistanceMultiplier,
                                                    widescreenCulling, excludeGlitchActors);

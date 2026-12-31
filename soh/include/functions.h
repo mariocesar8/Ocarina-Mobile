@@ -2465,8 +2465,14 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
 // Ocarina Mobile: variante com os valores de CVar ja lidos, pra nao buscar
 // configuracao (hash de string) por ator a cada quadro no loop de desenho.
 s32 Ship_CalcShouldDrawAndUpdateEx(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW,
-                                   bool* shouldDraw, bool* shouldUpdate, s32 multiplier, s32 widescreenCulling,
+                                   bool* shouldDraw, bool* shouldUpdate, f32 multiplier, s32 widescreenCulling,
                                    s32 excludeGlitchActors);
+// Ocarina Mobile: multiplicador efetivo da distancia de renderizacao.
+// Com a renderizacao dinamica ligada, slowdown sustentado baixa o
+// multiplicador suavemente ate 1 (Original), segura 30s e restaura a
+// escolha do usuario. Implementado no MobileImpl (libultraship), onde
+// a velocidade real da simulacao e medida.
+f32 OcarinaEffectiveDrawDistanceMultiplier(s32 userMultiplier, s32 dynamicEnabled);
 
 // #region SOH [Rocs Feather]
 void func_80838940(Player* this, LinkAnimationHeader* anim, f32 arg2, PlayState* play, u16 sfxId);

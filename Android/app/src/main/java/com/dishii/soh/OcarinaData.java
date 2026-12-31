@@ -848,9 +848,8 @@ public final class OcarinaData {
     // Além dos CVars, o motor lê chaves de topo do mesmo shipofharkinian.json,
     // ex.: Window.Backend.Id / Window.Backend.Name (seleção do backend gráfico
     // em libultraship/src/ship/config/Config.cpp). Os ids espelham o enum
-    // Ship::WindowBackend: 0=DX11, 1=OpenGL, 2=Metal, 3=Vulkan (beta, Ocarina).
+    // Ship::WindowBackend: 0=DX11, 1=OpenGL, 2=Metal, somente OpenGL ES.
     public static final int BACKEND_OPENGL = 1;
-    public static final int BACKEND_VULKAN_BETA = 3;
 
     public static int getConfigInt(Context context, String dottedName, int defaultValue) {
         JSONObject root = readConfig(context);
@@ -886,11 +885,10 @@ public final class OcarinaData {
 
     /** Backend gráfico escolhido no launcher (padrão: OpenGL ES, estável). */
     public static int getGraphicsBackend(Context context) {
-        return getConfigInt(context, "Window.Backend.Id", BACKEND_OPENGL);
+        return BACKEND_OPENGL; // ignora escolha antiga salva
     }
 
     public static boolean setGraphicsBackend(Context context, int backendId) {
-        String name = backendId == BACKEND_VULKAN_BETA ? "Vulkan" : "OpenGL";
         return setConfigIntAndString(context, "Window.Backend.Id", backendId,
                 "Window.Backend.Name", name);
     }

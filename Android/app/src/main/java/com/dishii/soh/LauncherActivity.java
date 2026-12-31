@@ -97,6 +97,22 @@ public class LauncherActivity extends Activity {
     private static final int COLOR_MISSING = Color.rgb(255, 190, 140);
     private static final String APP_VERSION = "1.0.0";
 
+    // Presets graficos (topo de Configuracoes > Graficos): cada preset e
+    // so um conjunto das opcoes reais que ja existem abaixo no card
+    // (resolucao interna, FPS, anti-aliasing, distancia e VSync, este
+    // ligado em todos). Nao ha estado guardado do preset: o ativo e
+    // calculado dos valores atuais das CVars a cada desenho da tela,
+    // entao mudar qualquer opcao na mao depois vira "Personalizado"
+    // sem quebrar nada.
+    private static final String[] PRESET_NAMES = {"Leve", "Normal", "Alto", "Ultra"};
+    private static final float[] PRESET_RESOLUTION = {0.5f, 1.0f, 1.0f, 1.5f};
+    private static final int[] PRESET_FPS = {30, 60, 90, 120};
+    // Anti-aliasing no mesmo esquema dos botoes abaixo: FXAA e o
+    // pos-filtro ligado com MSAA desligado (1); MSAA desliga o pos-filtro.
+    private static final int[] PRESET_MSAA = {1, 1, 2, 4};
+    private static final int[] PRESET_POST_FILTER = {0, 1, 0, 0};
+    private static final int[] PRESET_DRAW_DISTANCE = {1, 1, 2, 3};
+
     private String currentScreen = "home";
     // Tela do conteúdo atualmente exibido e sua rolagem: ao reconstruir a
     // mesma tela (ex.: mudar uma configuração), a posição é restaurada em
@@ -1620,39 +1636,38 @@ public class LauncherActivity extends Activity {
         // ------------------------------------------------------ Gráficos
         LinearLayout gfxCard = card();
         gfxCard.addView(text("Gráficos", 16, COLOR_GOLD, true));
-        int backend = OcarinaData.getGraphicsBackend(this);
-        gfxCard.addView(text("API gráfica: "
-                + (backend == OcarinaData.BACKEND_VULKAN_BETA ? "Vulkan (MUITO EXPERIMENTAL)" : "OpenGL ES"),
+
+        // Preset grafico no topo: um toque aplica de uma vez as opcoes
+        // reais abaixo (resolucao, FPS, anti-aliasing, distancia e
+        // VSync). O titulo mostra o preset cujos valores batem com os
+        // atuais; se nao bater nenhum, e Personalizado.
+        int activePreset = activeGraphicsPreset();
+        gfxCard.addView(text("Preset gráfico: " + (activePreset >= 0
+                        ? PRESET_NAMES[activePreset] : "Personalizado"),
                 14, COLOR_TEXT, true));
-        gfxCard.addView(text("OpenGL ES é o padrão estável. Vulkan é MUITO EXPERIMENTAL "
-                + "e pode ter falhas visuais ou de desempenho. Se o aparelho/driver não "
-                + "suportar ou a inicialização falhar, o jogo volta sozinho para OpenGL ES, "
-                + "a opção muda aqui no launcher e o motivo fica no log — nunca tela preta "
-                + "silenciosa. Vale na próxima abertura do jogo.",
-                12, COLOR_MUTED, false));
-        LinearLayout apiRow = new LinearLayout(this);
-        apiRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button openglButton = smallButton("OpenGL ES"
-                + (backend != OcarinaData.BACKEND_VULKAN_BETA ? " ✓" : ""));
-        openglButton.setOnClickListener(v -> {
-            OcarinaData.setGraphicsBackend(this, OcarinaData.BACKEND_OPENGL);
-            toast("API gráfica: OpenGL ES. Vale na próxima abertura.");
-            showSettings();
-        });
-        apiRow.addView(openglButton, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button vulkanButton = smallButton("Vulkan (muito experimental)"
-                + (backend == OcarinaData.BACKEND_VULKAN_BETA ? " ✓" : ""));
-        vulkanButton.setOnClickListener(v -> {
-            OcarinaData.setGraphicsBackend(this, OcarinaData.BACKEND_VULKAN_BETA);
-            toast("API gráfica: Vulkan (MUITO EXPERIMENTAL). "
-                    + "Se não funcionar neste aparelho, volta sozinho para OpenGL ES. "
-                    + "Vale na próxima abertura.");
-            showSettings();
-        });
-        apiRow.addView(vulkanButton, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        gfxCard.addView(apiRow);
+        gfxCard.addView(text("Um toque ajusta resolução, FPS, anti-aliasing, "
+                + "distância e VSync juntos. Leve: 50%, 30 FPS, sem "
+                + "anti-aliasing, distância original. Normal: 100%, 60 FPS, "
+                + "FXAA, distância original. Alto: 100%, 90 FPS, MSAA 2x, "
+                + "distância 2x. Ultra: 150%, 120 FPS, MSAA 4x, distância "
+                + "3x. Todos com VSync ligado. Mudar qualquer dessas opções "
+                + "abaixo vira Personalizado.", 12, COLOR_MUTED, false));
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < PRESET_NAMES.length; i++) {
+            final int preset = i;
+            Button button = smallButton(PRESET_NAMES[i]
+                    + (activePreset == i ? " ✓" : ""));
+            button.setOnClickListener(v -> {
+                applyGraphicsPreset(preset);
+                toast("Preset gráfico: " + PRESET_NAMES[preset]
+                        + ". Vale na próxima abertura.");
+                showSettings();
+            });
+            presetRow.addView(button, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        gfxCard.addView(presetRow);
         gfxCard.addView(spacer(8));
 
         // FPS (interpolação): Original/30/60/90/120 via
@@ -1899,6 +1914,16 @@ public class LauncherActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         gfxCard.addView(drawRow);
+        // Renderizacao dinamica (pedido do Cesar): slowdown sustentado
+        // baixa a distancia pra Original por 30 segundos e depois
+        // volta sozinho ao que ele escolheu acima.
+        addCvarSwitch(gfxCard, "Renderização dinâmica",
+                "Se a velocidade do jogo cair, a distância de "
+                        + "renderização volta pra Original por 30 "
+                        + "segundos e depois retorna ao que você "
+                        + "escolheu. A baixa e a volta são suaves, "
+                        + "sem corte seco.",
+                "gEnhancements.DynamicRenderDistance", 0);
         gfxCard.addView(spacer(8));
 
         // Vídeo de fundo do launcher (sem seletor de vídeo: vale o vídeo
@@ -1917,7 +1942,13 @@ public class LauncherActivity extends Activity {
         boolean vsync = OcarinaData.getCVarInt(this, "gSettings.VsyncEnabled", 1) != 0;
         gfxCard.addView(switchInline("VSync",
                 "Evita cortes na imagem; limita o FPS à taxa da tela", vsync,
-                checked -> OcarinaData.setCVarInt(this, "gSettings.VsyncEnabled", checked ? 1 : 0)));
+                checked -> {
+                    OcarinaData.setCVarInt(this, "gSettings.VsyncEnabled",
+                            checked ? 1 : 0);
+                    // Redesenha para o titulo do preset no topo virar
+                    // Personalizado na hora, como nas outras opcoes.
+                    showSettings();
+                }));
         boolean perfPanel = OcarinaData.prefs(this)
                 .getBoolean(OcarinaData.PREF_PERF_PANEL, false);
         gfxCard.addView(switchInline("Painel de desempenho",
@@ -2289,6 +2320,69 @@ public class LauncherActivity extends Activity {
         root.addView(spacer(14));
         root.addView(backButton());
         setScreenContent(scroll(root));
+    }
+
+    /**
+     * Preset cujos valores batem com as CVars atuais, ou -1
+     * (Personalizado). Usa os mesmos padroes e leituras das opcoes
+     * abaixo no card de Graficos.
+     */
+    private int activeGraphicsPreset() {
+        int fps = OcarinaData.getCVarInt(this, "gSettings.InterpolationFPS", 20);
+        boolean matchRefresh = OcarinaData.getCVarInt(this,
+                "gSettings.MatchRefreshRate", 0) != 0;
+        float internalRes = OcarinaData.getCVarFloat(this,
+                "gSettings.InternalResolution", 1.0f);
+        int msaa = OcarinaData.getCVarInt(this, "gSettings.MSAAValue", 1);
+        // So o valor 1 e FXAA; qualquer outro (inclusive o pos-filtro
+        // antigo removido, que a tela zera ao desenhar) vale desligado.
+        int postFilter = OcarinaData.getCVarInt(this,
+                "gSettings.PostFilter", 0) == 1 ? 1 : 0;
+        int drawDistance = OcarinaData.getCVarInt(this,
+                "gEnhancements.DisableDrawDistance", 1);
+        if (drawDistance < 1) {
+            drawDistance = 1;
+        } else if (drawDistance > 5) {
+            drawDistance = 5;
+        }
+        boolean vsync = OcarinaData.getCVarInt(this,
+                "gSettings.VsyncEnabled", 1) != 0;
+        for (int i = 0; i < PRESET_NAMES.length; i++) {
+            if (!matchRefresh && fps == PRESET_FPS[i]
+                    && Math.abs(internalRes - PRESET_RESOLUTION[i]) < 0.01f
+                    && msaa == PRESET_MSAA[i]
+                    && postFilter == PRESET_POST_FILTER[i]
+                    && drawDistance == PRESET_DRAW_DISTANCE[i]
+                    && vsync) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Aplica um preset gravando as mesmas CVars das opcoes manuais,
+     * inclusive as acopladas: FPS fixo desliga o "acompanhar taxa da
+     * tela" e distancia aumentada desliga o fade proprio dos Kokiri,
+     * igual aos botoes abaixo. API grafica e proporcao nao fazem parte
+     * do preset e ficam como estao.
+     */
+    private void applyGraphicsPreset(int preset) {
+        OcarinaData.setCVarFloat(this, "gSettings.InternalResolution",
+                PRESET_RESOLUTION[preset]);
+        OcarinaData.setCVarInt(this, "gSettings.InterpolationFPS",
+                PRESET_FPS[preset]);
+        OcarinaData.setCVarInt(this, "gSettings.MatchRefreshRate", 0);
+        OcarinaData.setCVarInt(this, "gSettings.PostFilter",
+                PRESET_POST_FILTER[preset]);
+        OcarinaData.setCVarInt(this, "gSettings.MSAAValue",
+                PRESET_MSAA[preset]);
+        OcarinaData.setCVarInt(this, "gEnhancements.DisableDrawDistance",
+                PRESET_DRAW_DISTANCE[preset]);
+        OcarinaData.setCVarInt(this,
+                "gEnhancements.DisableKokiriDrawDistance",
+                PRESET_DRAW_DISTANCE[preset] > 1 ? 1 : 0);
+        OcarinaData.setCVarInt(this, "gSettings.VsyncEnabled", 1);
     }
 
     /** Interruptor ligado a uma CVar inteira 0/1 do motor. */

@@ -1,0 +1,503 @@
+diff --git a/include/fast/backends/gfx_opengl.h b/include/fast/backends/gfx_opengl.h
+index 5fbbe4a..6398476 100644
+--- a/include/fast/backends/gfx_opengl.h
++++ b/include/fast/backends/gfx_opengl.h
+@@ -38,6 +38,11 @@ struct ShaderProgram {
+     GLint texture_width_location;
+     GLint texture_height_location;
+     GLint texture_filtering_location;
++    // OCARINA_GL_PERF: ultimos frame_count/noise_scale ja enviados para
++    // este programa; dentro do mesmo quadro eles nao mudam, entao trocar
++    // de shader nao precisa reenviar os dois uniforms.
++    int32_t lastFrameCount = -1;
++    float lastNoiseScale = -1.0f;
+ };
+ 
+ struct FramebufferOGL {
+@@ -53,6 +58,12 @@ struct TextureInfo {
+     uint16_t width;
+     uint16_t height;
+     uint16_t filtering;
++    // OCARINA_GL_PERF: ultimos parametros de sampler aplicados nesta
++    // textura (-1/0xFFFFFFFF = nenhum). Invalidado ao criar/apagar a
++    // textura, porque o id pode ser reaproveitado por outra textura.
++    int32_t samplerFilter = -1;
++    uint32_t samplerWrapS = 0xFFFFFFFFu;
++    uint32_t samplerWrapT = 0xFFFFFFFFu;
+ };
+ 
+ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+@@ -137,6 +148,18 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+     GLuint mPostFilterVao = 0;
+     GLuint mPostFilterVbo = 0;
+     bool mPostFilterFailed = false;
++    // OCARINA_GL_PERF: locations dos uniforms do FXAA (antes eram
++    // buscadas com glGetUniformLocation a cada quadro), cache dos
++    // uniforms por desenho (texture_filtering/width/height) e do
++    // viewport, para nao repetir chamadas GL com o mesmo valor.
++    GLint mPostFilterTexLoc = -1;
++    GLint mPostFilterTexelLoc = -1;
++    ShaderProgram* mPerDrawUniformPrg = nullptr;
++    GLuint mPerDrawUniformTexIds[2] = {};
++    GLint mPerDrawUniformFiltering[2] = {};
++    GLint mPerDrawUniformWidth[2] = {};
++    GLint mPerDrawUniformHeight[2] = {};
++    int mViewportCache[4] = { 0, 0, 0, 0 };
+     GLuint mPixelDepthRb = 0;
+     GLuint mPixelDepthFb = 0;
+     size_t mPixelDepthRbSize = 0;
+diff --git a/include/fast/interpreter.h b/include/fast/interpreter.h
+index 5816f89..a79d49b 100644
+--- a/include/fast/interpreter.h
++++ b/include/fast/interpreter.h
+@@ -484,6 +484,11 @@ class Interpreter {
+     int32_t mCurWindowPosX{};
+     int32_t mCurWindowPosY{};
+     GfxDimensions mCurDimensions{};        // gfx_current_dimensions;
++    // OCARINA_GL_PERF: cache da proporcao usada em AdjXForAspectRatio
++    // (antes: uma divisao float por vertice; resultado identico).
++    mutable uint32_t mAdjXCacheWidth = 0;
++    mutable uint32_t mAdjXCacheHeight = 0;
++    mutable float mAdjXCacheAspect = 1.0f;
+     GfxDimensions mPrvDimensions{};        // gfx_prev_dimensions;
+     XYWidthHeight mGameWindowViewport{};   // gfx_current_game_window_viewport;
+     XYWidthHeight mNativeDimensions{};     // gfx_native_dimensions;
+diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
+index c4e3af7..7c1a96d 100644
+--- a/src/fast/backends/gfx_opengl.cpp
++++ b/src/fast/backends/gfx_opengl.cpp
+@@ -27,6 +27,23 @@
+ #include "fast/interpreter.h"
+ #include "ship/config/ConsoleVariable.h"
+ 
++// OCARINA_GL_PERF: no OpenGL ES (Android) o stencil nunca e usado --
++// nao ha nenhum glStencil*/GL_STENCIL_TEST no motor nem no ImGui --,
++// entao os buffers de profundidade sao so profundidade (24 bits,
++// mesma precisao de antes) em vez de profundidade+stencil. Isso
++// economiza memoria e banda, principalmente com MSAA, onde cada
++// amostra carregava os 8 bits de stencil a toa. Fora do ES mantem o
++// formato antigo (a leitura de profundidade da CPU usa DEPTH_STENCIL).
++#ifdef USE_OPENGLES
++#define OCARINA_DEPTH_INTERNAL_FORMAT GL_DEPTH_COMPONENT24
++#define OCARINA_DEPTH_ATTACHMENT GL_DEPTH_ATTACHMENT
++#define OCARINA_DEPTH_BLIT_MASK GL_DEPTH_BUFFER_BIT
++#else
++#define OCARINA_DEPTH_INTERNAL_FORMAT GL_DEPTH24_STENCIL8
++#define OCARINA_DEPTH_ATTACHMENT GL_DEPTH_STENCIL_ATTACHMENT
++#define OCARINA_DEPTH_BLIT_MASK (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)
++#endif
++
+ namespace Fast {
+ int GfxRenderingAPIOGL::GetMaxTextureSize() {
+     GLint max_texture_size;
+@@ -57,6 +74,15 @@ static void VertexArraySetAttribs(ShaderProgram* prg) {
+ }
+ 
+ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
++    // OCARINA_GL_PERF: frame_count so muda uma vez por quadro e
++    // noise_scale so muda ao trocar de framebuffer; se este programa
++    // ja recebeu os valores atuais, nao reenviar a cada troca de
++    // shader (sao dezenas/centenas de trocas por quadro).
++    if (prg->lastFrameCount == (int32_t)mFrameCount && prg->lastNoiseScale == mCurrentNoiseScale) {
++        return;
++    }
++    prg->lastFrameCount = (int32_t)mFrameCount;
++    prg->lastNoiseScale = mCurrentNoiseScale;
+     glUniform1i(prg->frameCountLocation, mFrameCount);
+     glUniform1f(prg->noiseScaleLocation, mCurrentNoiseScale);
+ }
+@@ -64,12 +90,32 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
+ void GfxRenderingAPIOGL::SetPerDrawUniforms() {
+     if (mCurrentShaderProgram->usedTextures[0] || mCurrentShaderProgram->usedTextures[1]) {
+         GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
+-        glUniform1iv(mCurrentShaderProgram->texture_filtering_location, 2, filtering);
+-
+         GLint width[2] = { textures[mCurrentTextureIds[0]].width, textures[mCurrentTextureIds[1]].width };
+-        glUniform1iv(mCurrentShaderProgram->texture_width_location, 2, width);
+-
+         GLint height[2] = { textures[mCurrentTextureIds[0]].height, textures[mCurrentTextureIds[1]].height };
++
++        // OCARINA_GL_PERF: isto roda em todo DrawTriangles (todo lote),
++        // mas na maioria dos lotes seguidos o shader e as duas texturas
++        // sao os mesmos; os uniforms ja estao no programa com esses
++        // valores, entao pular os 3 glUniform1iv repetidos.
++        if (mPerDrawUniformPrg == mCurrentShaderProgram && mPerDrawUniformTexIds[0] == mCurrentTextureIds[0] &&
++            mPerDrawUniformTexIds[1] == mCurrentTextureIds[1] && mPerDrawUniformFiltering[0] == filtering[0] &&
++            mPerDrawUniformFiltering[1] == filtering[1] && mPerDrawUniformWidth[0] == width[0] &&
++            mPerDrawUniformWidth[1] == width[1] && mPerDrawUniformHeight[0] == height[0] &&
++            mPerDrawUniformHeight[1] == height[1]) {
++            return;
++        }
++        mPerDrawUniformPrg = mCurrentShaderProgram;
++        mPerDrawUniformTexIds[0] = mCurrentTextureIds[0];
++        mPerDrawUniformTexIds[1] = mCurrentTextureIds[1];
++        mPerDrawUniformFiltering[0] = filtering[0];
++        mPerDrawUniformFiltering[1] = filtering[1];
++        mPerDrawUniformWidth[0] = width[0];
++        mPerDrawUniformWidth[1] = width[1];
++        mPerDrawUniformHeight[0] = height[0];
++        mPerDrawUniformHeight[1] = height[1];
++
++        glUniform1iv(mCurrentShaderProgram->texture_filtering_location, 2, filtering);
++        glUniform1iv(mCurrentShaderProgram->texture_width_location, 2, width);
+         glUniform1iv(mCurrentShaderProgram->texture_height_location, 2, height);
+     }
+ }
+@@ -90,6 +136,12 @@ void GfxRenderingAPIOGL::LoadShader(ShaderProgram* new_prg) {
+     mCurrentShaderProgram = new_prg;
+     if (new_prg != mLastLoadedShader) {
+         glUseProgram(new_prg->openglProgramId);
++        // OCARINA_GL_PERF: garantir o VBO do Fast3D ligado antes de
++        // apontar os atributos e do glBufferData do DrawTriangles. O
++        // passe FXAA ligava o buffer dele e desligava (0) na criacao,
++        // e ninguem religava o do Fast3D: os quadros seguintes do jogo
++        // desenhavam com nenhum buffer ligado.
++        glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+         VertexArraySetAttribs(new_prg);
+         mLastLoadedShader = new_prg;
+     }
+@@ -530,11 +582,22 @@ GLuint GfxRenderingAPIOGL::NewTexture() {
+     GLuint ret;
+     glGenTextures(1, &ret);
+     textures.resize(std::max(textures.size(), (size_t)ret + 1));
++    // OCARINA_GL_PERF: id reaproveitado nao herda o cache de sampler
++    // da textura antiga que tinha este id.
++    textures[ret].samplerFilter = -1;
++    textures[ret].samplerWrapS = 0xFFFFFFFFu;
++    textures[ret].samplerWrapT = 0xFFFFFFFFu;
+     return ret;
+ }
+ 
+ void GfxRenderingAPIOGL::DeleteTexture(uint32_t texID) {
+     glDeleteTextures(1, &texID);
++    // OCARINA_GL_PERF: idem, invalidar o cache de sampler do id.
++    if (texID < textures.size()) {
++        textures[texID].samplerFilter = -1;
++        textures[texID].samplerWrapS = 0xFFFFFFFFu;
++        textures[texID].samplerWrapT = 0xFFFFFFFFu;
++    }
+ }
+ 
+ void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
+@@ -580,11 +643,25 @@ void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint
+         glActiveTexture(GL_TEXTURE0 + tile);
+     }
+     const GLint filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
++    const uint32_t wrapS = gfx_cm_to_opengl(cms);
++    const uint32_t wrapT = gfx_cm_to_opengl(cmt);
++    TextureInfo& info = textures[mCurrentTextureIds[tile]];
++    info.filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
++    // OCARINA_GL_PERF: os 4 glTexParameteri eram repetidos mesmo com
++    // os mesmos valores (ex.: textura reimportada do cache, ou o
++    // SetSamplerParameters(i, false, 0, 0) de toda textura nova seguido
++    // do ajuste real no primeiro triangulo). Se ja esta aplicado
++    // nesta textura, pular.
++    if (info.samplerFilter == filter && info.samplerWrapS == wrapS && info.samplerWrapT == wrapT) {
++        return;
++    }
++    info.samplerFilter = filter;
++    info.samplerWrapS = wrapS;
++    info.samplerWrapT = wrapT;
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+-    textures[mCurrentTextureIds[tile]].filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gfx_cm_to_opengl(cms));
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gfx_cm_to_opengl(cmt));
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
+ }
+ 
+ void GfxRenderingAPIOGL::SetDepthTestAndMask(bool depth_test, bool z_upd) {
+@@ -597,6 +674,12 @@ void GfxRenderingAPIOGL::SetZmodeDecal(bool zmode_decal) {
+ }
+ 
+ void GfxRenderingAPIOGL::SetViewport(int x, int y, int width, int height) {
++    // OCARINA_GL_PERF: guardar para o passe FXAA restaurar sem
++    // precisar de glGetIntegerv(GL_VIEWPORT) a cada quadro.
++    mViewportCache[0] = x;
++    mViewportCache[1] = y;
++    mViewportCache[2] = width;
++    mViewportCache[3] = height;
+     glViewport(x, y, width, height);
+ }
+ 
+@@ -696,12 +779,12 @@ void GfxRenderingAPIOGL::Init() {
+ 
+     glGenRenderbuffers(1, &mPixelDepthRb);
+     glBindRenderbuffer(GL_RENDERBUFFER, mPixelDepthRb);
+-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1, 1);
++    glRenderbufferStorage(GL_RENDERBUFFER, OCARINA_DEPTH_INTERNAL_FORMAT, 1, 1);
+     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+     glGenFramebuffers(1, &mPixelDepthFb);
+     glBindFramebuffer(GL_FRAMEBUFFER, mPixelDepthFb);
+-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mPixelDepthRb);
++    glFramebufferRenderbuffer(GL_FRAMEBUFFER, OCARINA_DEPTH_ATTACHMENT, GL_RENDERBUFFER, mPixelDepthRb);
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ 
+     mPixelDepthRbSize = 1;
+@@ -738,7 +821,7 @@ int GfxRenderingAPIOGL::CreateFramebuffer() {
+     GLuint rbo;
+     glGenRenderbuffers(1, &rbo);
+     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1, 1);
++    glRenderbufferStorage(GL_RENDERBUFFER, OCARINA_DEPTH_INTERNAL_FORMAT, 1, 1);
+     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+     GLuint fbo;
+@@ -764,6 +847,15 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width,
+     height = std::max(height, 1U);
+     msaa_level = std::min(msaa_level, (uint32_t)mMaxMsaaLevel);
+ 
++    // OCARINA_GL_PERF: isto e chamado todo quadro para o framebuffer
++    // da janela e para o do jogo, quase sempre com os mesmos valores;
++    // sem mudanca, nem o glBindFramebuffer precisa acontecer (quem
++    // desenha liga o framebuffer certo em StartDrawToFramebuffer).
++    if (fb.width == width && fb.height == height && fb.msaa_level == msaa_level && fb.invertY == opengl_invertY &&
++        fb.has_depth_buffer == has_depth_buffer) {
++        return;
++    }
++
+     glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
+ 
+     if (fb_id != 0) {
+@@ -785,17 +877,17 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width,
+             (fb.width != width || fb.height != height || fb.msaa_level != msaa_level || !fb.has_depth_buffer)) {
+             glBindRenderbuffer(GL_RENDERBUFFER, fb.rbo);
+             if (msaa_level <= 1) {
+-                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
++                glRenderbufferStorage(GL_RENDERBUFFER, OCARINA_DEPTH_INTERNAL_FORMAT, width, height);
+             } else {
+-                glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_level, GL_DEPTH24_STENCIL8, width, height);
++                glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_level, OCARINA_DEPTH_INTERNAL_FORMAT, width, height);
+             }
+             glBindRenderbuffer(GL_RENDERBUFFER, 0);
+         }
+ 
+         if (!fb.has_depth_buffer && has_depth_buffer) {
+-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fb.rbo);
++            glFramebufferRenderbuffer(GL_FRAMEBUFFER, OCARINA_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fb.rbo);
+         } else if (fb.has_depth_buffer && !has_depth_buffer) {
+-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
++            glFramebufferRenderbuffer(GL_FRAMEBUFFER, OCARINA_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+         }
+     }
+ 
+@@ -845,7 +937,19 @@ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_sour
+ 
+     glBlitFramebuffer(0, 0, fb_src.width, fb_src.height, 0, 0, fb_dst.width, fb_dst.height, GL_COLOR_BUFFER_BIT,
+                       GL_NEAREST);
+-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
++#ifdef USE_OPENGLES
++    // OCARINA_GL_PERF: a profundidade do framebuffer MSAA nao e mais
++    // lida neste quadro (no proximo ela e limpa antes de desenhar);
++    // avisar o driver permite nao gravar esses tiles na memoria.
++    {
++        const GLenum invalidateAttachments[] = { GL_DEPTH_ATTACHMENT };
++        glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, invalidateAttachments);
++    }
++#endif
++    // OCARINA_GL_PERF: ligar o framebuffer atual de verdade (antes
++    // ligava o numero do indice como se fosse o id do framebuffer;
++    // so funcionava porque o indice atual aqui e 0).
++    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
+ 
+     if (mLastScissorEnabled != 1) {
+         mLastScissorEnabled = 1;
+@@ -963,6 +1067,10 @@ void GfxRenderingAPIOGL::ApplyPostFilter(int fb_id_target, int fb_id_source, int
+             mPostFilterFailed = true;
+             return;
+         }
++        // OCARINA_GL_PERF: guardar as locations uma vez (antes eram
++        // 2 glGetUniformLocation por quadro).
++        mPostFilterTexLoc = glGetUniformLocation(mPostFilterProgram, "uTex");
++        mPostFilterTexelLoc = glGetUniformLocation(mPostFilterProgram, "uTexel");
+         const float triangle[] = { -1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f };
+         glGenVertexArrays(1, &mPostFilterVao);
+         glBindVertexArray(mPostFilterVao);
+@@ -972,20 +1080,31 @@ void GfxRenderingAPIOGL::ApplyPostFilter(int fb_id_target, int fb_id_source, int
+         glEnableVertexAttribArray(0);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+         glBindVertexArray(0);
+-        glBindBuffer(GL_ARRAY_BUFFER, 0);
++        // OCARINA_GL_PERF: religar o VBO do Fast3D (antes desligava
++        // com 0 e o desenho do jogo nos quadros seguintes ficava sem
++        // buffer ligado).
++        glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+     }
+ 
+-    // Salva estado que o Fast3D/ImGui esperam encontrar.
+-    GLint prevProgram = 0, prevVao = 0, prevFramebuffer = 0, prevActiveTexture = 0;
+-    GLint prevViewport[4] = { 0, 0, 0, 0 };
+-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFramebuffer);
+-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
+-    glGetIntegerv(GL_VIEWPORT, prevViewport);
+-    GLboolean prevBlend = glIsEnabled(GL_BLEND);
+-    GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+-    GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
++    // OCARINA_GL_PERF: sem glGetIntegerv/glIsEnabled por quadro (8
++    // consultas ao driver, que podem travar o pipeline em alguns
++    // aparelhos). O estado e conhecido pelos caches do proprio
++    // backend: blend/scissor rastreados em mLastBlendEnabled/
++    // mLastScissorEnabled, profundidade pelo ultimo DrawTriangles,
++    // viewport pelo cache do SetViewport. So na primeira vez (cache
++    // ainda invalido) consulta o driver uma unica vez. O ImGui liga
++    // programa/VAO/viewport proprios ao desenhar, e o Fast3D religa
++    // os dele (mLastLoadedShader e invalidado abaixo), entao nao e
++    // preciso restaurar programa/VAO anteriores.
++    if (mLastBlendEnabled < 0) {
++        mLastBlendEnabled = glIsEnabled(GL_BLEND) ? 1 : 0;
++    }
++    if (mLastScissorEnabled < 0) {
++        mLastScissorEnabled = glIsEnabled(GL_SCISSOR_TEST) ? 1 : 0;
++    }
++    const bool prevBlend = mLastBlendEnabled == 1;
++    const bool prevScissor = mLastScissorEnabled == 1;
++    const bool prevDepth = mLastDepthTest == 1 || mLastDepthMask == 1;
+ 
+     glBindFramebuffer(GL_FRAMEBUFFER, fb_dst.fbo);
+     glViewport(0, 0, (GLsizei)fb_dst.width, (GLsizei)fb_dst.height);
+@@ -995,26 +1114,42 @@ void GfxRenderingAPIOGL::ApplyPostFilter(int fb_id_target, int fb_id_source, int
+     glUseProgram(mPostFilterProgram);
+     glActiveTexture(GL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, fb_src.clrbuf);
+-    glUniform1i(glGetUniformLocation(mPostFilterProgram, "uTex"), 0);
+-    glUniform2f(glGetUniformLocation(mPostFilterProgram, "uTexel"),
+-                1.0f / (float)fb_src.width, 1.0f / (float)fb_src.height);
++    glUniform1i(mPostFilterTexLoc, 0);
++    glUniform2f(mPostFilterTexelLoc, 1.0f / (float)fb_src.width, 1.0f / (float)fb_src.height);
+     glBindVertexArray(mPostFilterVao);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+     glBindVertexArray(0);
+ 
+-    // Restaura estado.
++    // Restaura estado (OCARINA_GL_PERF: pelos caches, sem glGet*).
++#ifdef USE_OPENGLES
++    // A profundidade do frame do jogo nao e mais lida neste quadro
++    // (no proximo ela e limpa); avisar o driver evita gravar os
++    // tiles de profundidade na memoria.
++    glBindFramebuffer(GL_FRAMEBUFFER, fb_src.fbo);
++    {
++        const GLenum invalidateAttachments[] = { GL_DEPTH_ATTACHMENT };
++        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, invalidateAttachments);
++    }
++#endif
+     glBindTexture(GL_TEXTURE_2D, 0);
+-    glActiveTexture((GLenum)prevActiveTexture);
+-    glUseProgram((GLuint)prevProgram);
+-    glBindVertexArray((GLuint)prevVao);
+-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFramebuffer);
+-    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
++    // A unidade 0 ficou sem textura: registrar, senao o proximo
++    // SelectTexture com a mesma textura de antes pulava o
++    // glBindTexture achando que ela ainda estava ligada.
++    mLastBoundTextures[0] = 0;
++    mLastActiveTexture = 0;
++    glUseProgram(0);
++#if defined(__APPLE__) || defined(USE_OPENGLES)
++    glBindVertexArray(mOpenglVao);
++#else
++    glBindVertexArray(0);
++#endif
++    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
++    glViewport(mViewportCache[0], mViewportCache[1], mViewportCache[2], mViewportCache[3]);
+     if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+     if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+     if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+-    mLastBlendEnabled = -1;
+-    mLastScissorEnabled = -1;
+-    mLastActiveTexture = -1;
++    // mLastBlendEnabled/mLastScissorEnabled continuam validos: o
++    // estado restaurado e exatamente o que eles registram.
+     mLastLoadedShader = nullptr;
+ }
+ 
+@@ -1135,8 +1270,8 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+             glDeleteRenderbuffers(1, &mPixelDepthRb);
+             glGenRenderbuffers(1, &mPixelDepthRb);
+             glBindRenderbuffer(GL_RENDERBUFFER, mPixelDepthRb);
+-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, coordinates.size(), 1);
+-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mPixelDepthRb);
++            glRenderbufferStorage(GL_RENDERBUFFER, OCARINA_DEPTH_INTERNAL_FORMAT, coordinates.size(), 1);
++            glFramebufferRenderbuffer(GL_FRAMEBUFFER, OCARINA_DEPTH_ATTACHMENT, GL_RENDERBUFFER, mPixelDepthRb);
+             glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+             mPixelDepthRbSize = coordinates.size();
+@@ -1155,7 +1290,7 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+                 if (fb.invertY) {
+                     y = fb.height - y;
+                 }
+-                glBlitFramebuffer(x, y, x + 1, y + 1, i, 0, i + 1, 1, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT,
++                glBlitFramebuffer(x, y, x + 1, y + 1, i, 0, i + 1, 1, OCARINA_DEPTH_BLIT_MASK,
+                                   GL_NEAREST);
+                 ++i;
+             }
+@@ -1174,7 +1309,9 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+         }
+     }
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
++    // OCARINA_GL_PERF: ligar o framebuffer atual de verdade (antes
++    // ligava o numero do indice como se fosse o id).
++    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
+ 
+     return res;
+ }
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index f7fb12e..eae6bf0 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -363,7 +363,14 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+ #endif
+         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
++#if defined(__ANDROID__)
++        // OCARINA_GL_PERF: stencil nunca e usado (nem pelo Fast3D nem
++        // pelo ImGui); pedir 0 evita o driver reservar esse buffer na
++        // superficie da janela. A profundidade continua 24 bits.
++        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
++#else
+         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
++#endif
+         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+     } else {
+         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "metal");
+diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
+index 70f544f..abd5c7c 100644
+--- a/src/fast/interpreter.cpp
++++ b/src/fast/interpreter.cpp
+@@ -104,7 +104,14 @@ static std::string GetPathWithoutFileName(char* filePath) {
+     return filePath;
+ }
+ 
+-constexpr size_t MAX_TRI_BUFFER = 256;
++// OCARINA_GL_PERF: 256 -> 2048 triangulos por lote. O desenho so era
++// cortado (glBufferData + glDrawArrays + uniforms) a cada 256
++// triangulos mesmo sem nenhuma mudanca de estado; com distancia de
++// renderizacao maior sao milhares de triangulos por quadro. Mesmos
++// triangulos, mesma ordem, mesmos cortes por mudanca de estado
++// (Flush continua sendo chamado antes de cada mudanca): so muda o
++// agrupamento. Custo: buffer de ~768 KB em vez de ~96 KB.
++constexpr size_t MAX_TRI_BUFFER = 2048;
+ 
+ Interpreter::Interpreter() {
+     mRsp = new RSP();
+@@ -1205,7 +1212,15 @@ float Interpreter::AdjXForAspectRatio(float x) const {
+     if (mFbActive) {
+         return x;
+     } else {
+-        return x * (4.0f / 3.0f) / ((float)mCurDimensions.width / (float)mCurDimensions.height);
++        // OCARINA_GL_PERF: a proporcao so muda quando a resolucao muda;
++        // cachear evita uma divisao float por vertice (mesmo resultado,
++        // bit a bit: a divisao guardada e a mesma de antes).
++        if (mAdjXCacheWidth != mCurDimensions.width || mAdjXCacheHeight != mCurDimensions.height) {
++            mAdjXCacheWidth = mCurDimensions.width;
++            mAdjXCacheHeight = mCurDimensions.height;
++            mAdjXCacheAspect = (float)mCurDimensions.width / (float)mCurDimensions.height;
++        }
++        return x * (4.0f / 3.0f) / mAdjXCacheAspect;
+     }
+ }
+ 

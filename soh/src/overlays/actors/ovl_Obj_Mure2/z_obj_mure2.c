@@ -225,21 +225,23 @@ void ObjMure2_Update(Actor* thisx, PlayState* play) {
     // Ocarina Mobile: CVars lidas 1 vez por quadro de logica para todos
     // os grupos (a opcao so muda no launcher, vale na proxima abertura).
     static u32 sCachedFrame = 0xFFFFFFFF;
-    static s32 sCachedDistance = 1;
+    static f32 sCachedDistance = 1.0f;
     static s32 sCachedWidescreen = 0;
     if (sCachedFrame != play->gameplayFrames) {
         sCachedFrame = play->gameplayFrames;
-        sCachedDistance = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+        sCachedDistance = OcarinaEffectiveDrawDistanceMultiplier(
+            CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1),
+            CVarGetInteger(CVAR_ENHANCEMENT("DynamicRenderDistance"), 0));
         sCachedWidescreen = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0);
     }
-    s32 distanceMultiplier = sCachedDistance;
-    if (sCachedWidescreen || distanceMultiplier > 1) {
+    f32 distanceMultiplier = sCachedDistance;
+    if (sCachedWidescreen || distanceMultiplier > 1.001f) {
         f32 originalAspectRatio = 4.0f / 3.0f;
         f32 currentAspectRatio = OTRGetAspectRatio();
         // Adjust ratio difference based on field of view testing
         f32 ratioAdjusted = 1.0f + (MAX(currentAspectRatio / originalAspectRatio, 1.0f) / 1.5f);
         // Distance multiplier is squared due to the checks above for squared distances
-        distanceMultiplier = SQ(MAX(distanceMultiplier, 1));
+        distanceMultiplier = SQ(MAX(distanceMultiplier, 1.0f));
 
         // Prefer the largest of the three values
         this->unk_184 = MAX(MAX((f32)distanceMultiplier, ratioAdjusted), this->unk_184);

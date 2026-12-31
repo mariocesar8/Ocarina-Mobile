@@ -18,8 +18,8 @@ pessoa fornece seus próprios arquivos de jogo legalmente.
 
 **Ocarina Mobile** — por **César Davi**, com apoio de Muse, GPT e Gemini.
 
-- OpenGL ES é o padrão estável; **Vulkan é MUITO EXPERIMENTAL**, com retorno
-  automático para OpenGL ES se falhar, e ainda não foi validada em aparelho.
+- Somente **OpenGL ES**, otimizado para Android, com presets gráficos
+  Leve, Normal, Alto e Ultra.
 - Novidades desta versão: veja o [CHANGELOG](CHANGELOG.md).
 - Créditos e licenças do código aberto de origem estão mantidos abaixo.
 

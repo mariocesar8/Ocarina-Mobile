@@ -301,11 +301,8 @@ OTRGlobals::OTRGlobals() {
 
     context->InitConfiguration();
     context->InitConsoleVariables();
-    // Ocarina Mobile: log desde ja. A janela (e a tentativa Vulkan:
-    // probe/trial/fallback) nasce neste construtor, mas InitLogging so
-    // era chamado em Initialize(), depois: tudo que o backend grafico
-    // registrava na abertura se perdia e o fallback parecia "nem
-    // tentou". Initialize() chama InitLogging de novo e ele retorna
+    // Ocarina Mobile: log desde ja, antes da janela nascer neste
+    // construtor. Initialize() chama InitLogging de novo e ele retorna
     // sem fazer nada (logger ja existe); o padrao final e ajustado la.
     context->InitLogging(spdlog::level::info, spdlog::level::info);
 
