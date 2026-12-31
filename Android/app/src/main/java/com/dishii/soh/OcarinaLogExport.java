@@ -106,8 +106,7 @@ public final class OcarinaLogExport {
         sb.append("FPS (interpolação): ")
                 .append(match ? "acompanhar a tela" : String.valueOf(fps))
                 .append('\n');
-        sb.append("API gráfica: OpenGL ES
-");
+        sb.append("API gráfica: OpenGL ES\n");
         sb.append("Resolução interna: ").append(Math.round(
                 OcarinaData.getCVarFloat(
                         context, "gSettings.InternalResolution", 1.0f) * 100))
