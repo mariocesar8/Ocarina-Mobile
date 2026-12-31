@@ -64,8 +64,10 @@ int LifecycleEventWatch(void* userdata, SDL_Event* event) {
     return 1;
 }
 
+std::atomic<bool> gImGuiVkFailed{ false };
 void CheckVkResult(VkResult result) {
     if (result != VK_SUCCESS) {
+        gImGuiVkFailed.store(true);
         SPDLOG_ERROR("[Vulkan beta] ImGui Vulkan: VkResult {}.", (int)result);
     }
 }
@@ -97,14 +99,15 @@ bool CompileGlslToSpirv(const std::string& source, EShLanguage stage, std::vecto
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
 
-    if (!shader.parse(GetDefaultResources(), 450, false, EShMsgDefault)) {
+    if (!shader.parse(GetDefaultResources(), 450, false,
+                      (EShMessages)(EShMsgDefault | EShMsgVulkanRules | EShMsgSpvRules))) {
         SPDLOG_ERROR("[Vulkan beta] glslang parse falhou ({}): {}", stage == EShLangVertex ? "VS" : "FS",
                      shader.getInfoLog());
         return false;
     }
     glslang::TProgram program;
     program.addShader(&shader);
-    if (!program.link(EShMsgDefault)) {
+    if (!program.link((EShMessages)(EShMsgDefault | EShMsgVulkanRules | EShMsgSpvRules))) {
         SPDLOG_ERROR("[Vulkan beta] glslang link falhou: {}", program.getInfoLog());
         return false;
     }
@@ -118,6 +121,23 @@ bool CompileGlslToSpirv(const std::string& source, EShLanguage stage, std::vecto
     return !spirv.empty();
 }
 
+
+// Ocarina Mobile: a tentativa Vulkan acontece ANTES de o log do motor
+// existir (construtor da janela, antes de InitLogging), entao SPDLOG
+// daqui nao chegava ao arquivo exportado e o fallback parecia "nem
+// tentou". Cada etapa tambem vai para vulkan_status.txt na pasta de
+// dados, que o exportar log inclui. Sobrescreve a cada abertura com
+// Vulkan escolhida: o arquivo sempre mostra a ultima tentativa.
+void VulkanStatusWrite(const std::string& line, bool reset) {
+    try {
+        auto path = Ship::Context::GetPathRelativeToAppDirectory("vulkan_status.txt");
+        std::ofstream out(path, reset ? std::ios::trunc : std::ios::app);
+        if (out) {
+            out << line << "\n";
+        }
+    } catch (...) {
+    }
+}
 } // namespace
 
 // Definida em gfx_opengl.cpp (mesmo target libultraship): gera a fórmula do
@@ -136,10 +156,14 @@ bool VulkanProbe() {
     // responde "sem device/driver" aqui, e aí caímos para OpenGL ES.
     static std::atomic<int> cached{ -1 }; // -1 desconhecido, 0 sem suporte, 1 ok
     int known = cached.load();
+    VulkanStatusWrite("Tentativa Vulkan: teste do aparelho (probe) iniciado.", true);
     if (known >= 0) {
+        VulkanStatusWrite(known == 1 ? "Probe ok (cache do processo)." : "Probe reprovado (cache do processo).",
+                          false);
         return known == 1;
     }
     auto fail = [](const char* reason) {
+        VulkanStatusWrite(std::string("Probe reprovado: ") + reason + ". OpenGL ES assumiu nesta abertura.", false);
         SPDLOG_WARN("[Vulkan beta] Probe: {}; usando OpenGL ES nesta abertura. "
                     "A opcao no launcher volta para OpenGL ES; da para escolher Vulkan de novo depois.",
                     reason);
@@ -170,9 +194,7 @@ bool VulkanProbe() {
             }
         }
         if (!found) {
-            SPDLOG_WARN("[Vulkan beta] Probe: extensao de instance {} ausente; usando OpenGL ES.", wanted);
-            cached.store(0);
-            return false;
+            return fail((std::string("extensao de instance ausente: ") + wanted).c_str());
         }
     }
 
@@ -192,11 +214,9 @@ bool VulkanProbe() {
     VkInstance instance = VK_NULL_HANDLE;
     VkResult result = vkCreateInstance(&instanceInfo, nullptr, &instance);
     if (result != VK_SUCCESS) {
-        SPDLOG_WARN("[Vulkan beta] Probe: vkCreateInstance falhou (VkResult {}); usando OpenGL ES.",
-                    (int)result);
-        cached.store(0);
-        return false;
+        return fail((std::string("vkCreateInstance falhou (VkResult ") + std::to_string((int)result) + ")").c_str());
     }
+    VulkanStatusWrite("Probe: instance criada, enumerando devices.", false);
 
     uint32_t deviceCount = 0;
     vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
@@ -280,6 +300,7 @@ bool VulkanProbe() {
             continue; // tenta o próximo device, se houver
         }
         vkDestroyDevice(device, nullptr);
+        VulkanStatusWrite(std::string("Probe ok: ") + props.deviceName + ".", false);
         SPDLOG_INFO("[Vulkan beta] Probe ok: {} (Vulkan {}.{}.{}).", props.deviceName,
                     VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
                     VK_VERSION_PATCH(props.apiVersion));
@@ -494,7 +515,7 @@ bool GfxRenderingAPIVulkan::CreateSurface() {
 }
 
 bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width, uint32_t height, int32_t posX,
-                                            int32_t posY) {
+                                            int32_t posY, bool startFullScreen) {
     // Fase 5: trial antes de comprometer (ver gfx_vulkan.h). SDL_Init é
     // refcounted; o gfx_sdl2 chama de novo na inicialização normal.
     if (IsInitialized()) {
@@ -512,16 +533,44 @@ bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width
     if (window == nullptr) {
         // SDL_CreateWindow com SDL_WINDOW_VULKAN falha se libvulkan.so ou as
         // extensões de surface não existirem no aparelho.
+        VulkanStatusWrite(std::string("Trial reprovado: SDL_CreateWindow(Vulkan) falhou: ") + SDL_GetError() +
+                              ". OpenGL ES assumiu nesta abertura.",
+                          false);
         SPDLOG_WARN("[Vulkan beta] Trial: SDL_CreateWindow(Vulkan) falhou: {}; caindo para OpenGL ES.",
                     SDL_GetError());
         return false;
     }
-    if (!VulkanInitCore(window)) {
+    // Como no OpenGL (fullscreen antes do contexto): estilo/tamanho final
+    // ANTES de surface/swapchain, senao a transicao immersive/fullscreen
+    // do Android invalida o extent no meio da abertura.
+    if (startFullScreen) {
+        SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    }
+    // Surface transitoria (immersive/refresh/dialog destruindo ou
+    // redimensionando) nao pode reprovar de vez: bombear eventos e tentar
+    // de novo algumas vezes, como o EGL/SDL faz no caminho OpenGL.
+    bool coreOk = false;
+    for (int attempt = 0; attempt < 4 && !coreOk; attempt++) {
+        SDL_PumpEvents();
+        coreOk = VulkanInitCore(window);
+        if (!coreOk && attempt < 3) {
+            VulkanStatusWrite("Trial: tentativa " + std::to_string(attempt + 1) +
+                                  " falhou; tentando de novo apos bombear eventos.",
+                              false);
+            SDL_PumpEvents();
+            SDL_Delay(120);
+        }
+    }
+    if (!coreOk) {
+        VulkanStatusWrite("Trial reprovado na criacao de instance/surface/device/swapchain "
+                          "(detalhe no log do motor). OpenGL ES assumiu nesta abertura.",
+                          false);
         SPDLOG_WARN("[Vulkan beta] Trial falhou; caindo para OpenGL ES nesta abertura.");
         SDL_DestroyWindow(window);
         mWindow = nullptr;
         return false;
     }
+    VulkanStatusWrite("Trial: janela/surface/device/swapchain/recursos ok.", false);
     // O ImGui Vulkan so e iniciado de verdade dentro do Gui::Init, ja sem
     // caminho de fallback na mesma abertura (janela SDL Vulkan criada,
     // interpreter comprometido): se ele falhasse la, a sessao ficaria em
@@ -538,6 +587,7 @@ bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width
         }
         ImGui::DestroyContext();
         if (!imguiOk) {
+            VulkanStatusWrite("Trial reprovado no ImGui Vulkan. OpenGL ES assumiu nesta abertura.", false);
             SPDLOG_WARN("[Vulkan beta] Trial do ImGui Vulkan falhou; caindo para OpenGL ES nesta abertura.");
             ShutdownVulkan();
             SDL_DestroyWindow(window);
@@ -545,6 +595,49 @@ bool GfxRenderingAPIVulkan::VulkanTrialInit(const char* gameName, uint32_t width
             return false;
         }
     }
+    if (mSwapchain == VK_NULL_HANDLE) {
+        // Extent 0 adiado nao e trial aprovado: sem swapchain nao ha
+        // primeiro frame; fallback nesta abertura em vez de tela preta.
+        VulkanStatusWrite("Trial reprovado: swapchain nao criada (extent invalido). "
+                          "OpenGL ES assumiu nesta abertura.",
+                          false);
+        ShutdownVulkan();
+        SDL_DestroyWindow(window);
+        mWindow = nullptr;
+        return false;
+    }
+    // Primeiro frame de verdade ainda no trial: framebuffer interno com
+    // MSAA no tamanho da janela + acquire/clear/present. Falha aqui ainda
+    // tem fallback; depois do compromisso nao teria.
+    Init();
+    {
+        int fb = CreateFramebuffer();
+        uint32_t trialW = mSwapchainExtent.width > 0 ? mSwapchainExtent.width : width;
+        uint32_t trialH = mSwapchainExtent.height > 0 ? mSwapchainExtent.height : height;
+        UpdateFramebufferParameters(fb, trialW, trialH, 4, false, true, true, true);
+        bool fbOk = EnsureFramebufferImages(fb);
+        VulkanStatusWrite(fbOk ? "Trial: framebuffer interno MSAA ok."
+                               : "Trial: framebuffer interno MSAA falhou (degrada no jogo).",
+                          false);
+    }
+    {
+        uint64_t serialBefore = mFrameSerial;
+        StartFrame();
+        if (mFrameActive) {
+            FinishRender();
+        }
+        if (mFrameSerial == serialBefore) {
+            VulkanStatusWrite("Trial reprovado: primeiro frame nao apresentou. "
+                              "OpenGL ES assumiu nesta abertura.",
+                              false);
+            ShutdownVulkan();
+            SDL_DestroyWindow(window);
+            mWindow = nullptr;
+            return false;
+        }
+        VulkanStatusWrite("Trial: primeiro frame apresentado.", false);
+    }
+    VulkanStatusWrite("Trial ok: janela, surface, device, swapchain e ImGui validados. Vulkan ativa.", false);
     return true;
 }
 
@@ -607,10 +700,13 @@ bool GfxRenderingAPIVulkan::VulkanInitCore(SDL_Window* window) {
         return false;
     }
 
+    VulkanStatusWrite("Trial: instance criada.", false);
     if (!CreateSurface()) {
+        VulkanStatusWrite("Trial: SDL_Vulkan_CreateSurface falhou: " + std::string(SDL_GetError()) + ".", false);
         ShutdownVulkan();
         return false;
     }
+    VulkanStatusWrite("Trial: surface criada.", false);
 
     uint32_t deviceCount = 0;
     if (vkEnumeratePhysicalDevices(mInstance, &deviceCount, nullptr) != VK_SUCCESS || deviceCount == 0) {
@@ -688,6 +784,11 @@ bool GfxRenderingAPIVulkan::VulkanInitCore(SDL_Window* window) {
         vkGetPhysicalDeviceFormatProperties(mPhysicalDevice, candidate, &props);
         if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
             mDepthFormat = candidate;
+            // TRANSFER_SRC (readback de depth) nao e garantido em todo
+            // formato/driver: pedir sem suporte reprova vkCreateImage e,
+            // com ele, o trial inteiro. So pedir se o formato anunciar.
+            mDepthTransferSrc =
+                (props.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
             break;
         }
     }
@@ -752,7 +853,17 @@ bool GfxRenderingAPIVulkan::VulkanInitCore(SDL_Window* window) {
 
     mVsyncEnabled = QueryVsyncEnabled();
     mSwapchainDirty = true;
-    if (!CreateSwapchain()) {
+    if (!CreateSwapchain() && !mSwapchainExtentZero && !mSwapchainDegraded) {
+        // Driver listou caps mas recusou a criacao (MAILBOX/usage/imagens):
+        // segunda tentativa simples (FIFO, minimo de imagens, so
+        // COLOR_ATTACHMENT) antes de desistir para OpenGL ES.
+        VulkanStatusWrite("Swapchain recusada na forma completa; tentando forma simples "
+                          "(FIFO, minimo de imagens, sem transfer).",
+                          false);
+        mSwapchainDegraded = true;
+        DestroySwapchain();
+    }
+    if (mSwapchain == VK_NULL_HANDLE && !CreateSwapchain()) {
         if (!mSwapchainExtentZero) {
             // Fase 5: falha dura de swapchain no trial = fallback OpenGL ES,
             // nunca tela preta. Extent 0 transitório não é fatal: StartFrame
@@ -773,6 +884,11 @@ bool GfxRenderingAPIVulkan::VulkanInitCore(SDL_Window* window) {
         return false;
     }
 
+    VulkanStatusWrite(std::string("Trial: device pronto: ") + mDeviceProps.deviceName + ", swapchain " +
+                          std::to_string(mSwapchainExtent.width) + "x" +
+                          std::to_string(mSwapchainExtent.height) + ", present " +
+                          std::to_string((int)mPresentMode) + ".",
+                      false);
     SPDLOG_INFO("[Vulkan beta] Device pronto: {} (Vulkan {}.{}.{}), swapchain {}x{}, {} imagens, "
                 "present mode {}, refresh {} Hz, MSAA max {}x. Fases 4-5: framebuffer interno, "
                 "probe/trial/fallback (beta, sem teste no aparelho).",
@@ -866,8 +982,10 @@ VkPresentModeKHR GfxRenderingAPIVulkan::ChoosePresentMode(const std::vector<VkPr
     // "acompanhar a tela"), FIFO e o vsync classico e evita renderizar
     // frames descartados (bateria/calor). Sem vsync: MAILBOX, senao
     // IMMEDIATE (rasga, mas e o pedido), senao FIFO.
-    int targetFps = QueryTargetFps();
-    if (vsync && targetFps >= (int)mRefreshRate) {
+    (void)QueryTargetFps();
+    // VSync ligado = FIFO (recomendacao Samsung/Mali; MAILBOX descarta
+    // frames e custa GPU/bateria). O limitador por software paceia o alvo.
+    if (vsync) {
         return VK_PRESENT_MODE_FIFO_KHR;
     }
     if (has(VK_PRESENT_MODE_MAILBOX_KHR)) {
@@ -1145,7 +1263,7 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
     }
 
     mMinImageCount = std::max(caps.minImageCount, 2u); // ImGui exige >= 2
-    uint32_t imageCount = mMinImageCount + 1;
+    uint32_t imageCount = mSwapchainDegraded ? mMinImageCount : mMinImageCount + 1;
     if (caps.maxImageCount > 0) {
         imageCount = std::min(imageCount, caps.maxImageCount);
     }
@@ -1166,14 +1284,21 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     // Fase 4: blit de resolve/copy para a tela e readback da tela no meio
     // do frame precisam de transfer; pedir so se a surface suportar.
-    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+    if (!mSwapchainDegraded && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
-    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+    if (!mSwapchainDegraded && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; // fila gráfica = present
-    info.preTransform = caps.currentTransform;
+    // Sem pre-rotacao no render (viewport/ImGui em paisagem, como o GL):
+    // IDENTITY deixa o compositor rotacionar. Declarar currentTransform
+    // (ROTATE_90 num celular portrait em landscape) sem rotacionar a cena
+    // entrega a imagem deitada. So usar currentTransform se IDENTITY nao
+    // for suportado.
+    info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                            : caps.currentTransform;
     // compositeAlpha precisa ser um dos suportados (OPAQUE nem sempre esta).
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if ((caps.supportedCompositeAlpha & info.compositeAlpha) == 0) {
@@ -1187,12 +1312,27 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
         }
     }
     mRefreshRate = QueryRefreshRate(); // pode ter mudado (60 <-> 90/120 Hz)
-    info.presentMode = ChoosePresentMode(modes, mVsyncEnabled);
+    info.presentMode = mSwapchainDegraded ? VK_PRESENT_MODE_FIFO_KHR
+                                          : ChoosePresentMode(modes, mVsyncEnabled);
     mPresentMode = info.presentMode;
     mSwapchainUsage = info.imageUsage;
     info.clipped = VK_TRUE;
     info.oldSwapchain = VK_NULL_HANDLE; // a antiga já foi destruída
 
+    {
+        int drawableW = 0, drawableH = 0;
+        SDL_Vulkan_GetDrawableSize(mWindow, &drawableW, &drawableH);
+        VulkanStatusWrite("Swapchain: extent " + std::to_string(extent.width) + "x" +
+                              std::to_string(extent.height) + ", drawable " + std::to_string(drawableW) + "x" +
+                              std::to_string(drawableH) + ", currentTransform " +
+                              std::to_string((int)caps.currentTransform) + ", preTransform " +
+                              std::to_string((int)info.preTransform) + ", usage " +
+                              std::to_string((int)info.imageUsage) + "/" +
+                              std::to_string((int)caps.supportedUsageFlags) + ", present " +
+                              std::to_string((int)info.presentMode) + ", imagens " +
+                              std::to_string(imageCount) + ".",
+                          false);
+    }
     result = vkCreateSwapchainKHR(mDevice, &info, nullptr, &mSwapchain);
     if (result != VK_SUCCESS) {
         SPDLOG_ERROR("[Vulkan beta] vkCreateSwapchainKHR falhou (VkResult {}).", (int)result);
@@ -1243,7 +1383,8 @@ bool GfxRenderingAPIVulkan::CreateSwapchain() {
         depthInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         depthInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         // TRANSFER_SRC: GetPixelDepth da tela (modo direto) le este depth.
-        depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          (mDepthTransferSrc ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
         depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         result = vkCreateImage(mDevice, &depthInfo, nullptr, &mDepthImages[i]);
@@ -1386,6 +1527,15 @@ bool GfxRenderingAPIVulkan::RecreateSwapchain() {
     if (mDevice == VK_NULL_HANDLE || mInBackground) {
         return false;
     }
+    if (!mSurfaceValid && mSurface != VK_NULL_HANDLE) {
+        // Surface morta (present/acquire): destruir antes de recriar, senao
+        // CreateSurface devolve o handle velho e a swapchain nasce sobre
+        // surface invalida para sempre.
+        vkDeviceWaitIdle(mDevice);
+        DestroySwapchain();
+        vkDestroySurfaceKHR(mInstance, mSurface, nullptr);
+        mSurface = VK_NULL_HANDLE;
+    }
     if (!mSurfaceValid && !CreateSurface()) {
         return false;
     }
@@ -1438,6 +1588,7 @@ bool GfxRenderingAPIVulkan::CreateSyncObjects() {
 }
 
 bool GfxRenderingAPIVulkan::InitImGui() {
+    gImGuiVkFailed.store(false);
     ImGui_ImplVulkan_InitInfo info = {};
     info.ApiVersion = VK_API_VERSION_1_0;
     info.Instance = mInstance;
@@ -1454,15 +1605,27 @@ bool GfxRenderingAPIVulkan::InitImGui() {
     info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     info.PipelineCache = mPipelineCache;
     info.CheckVkResultFn = CheckVkResult;
-    if (!ImGui_ImplVulkan_Init(&info)) {
+    if (!ImGui_ImplVulkan_Init(&info) || gImGuiVkFailed.load()) {
         SPDLOG_ERROR("[Vulkan beta] ImGui_ImplVulkan_Init falhou.");
+        if (mImGuiInitialized) {
+            ImGui_ImplVulkan_Shutdown();
+            mImGuiInitialized = false;
+        }
         return false;
     }
     mImGuiInitialized = true;
+    if (gImGuiVkFailed.load()) {
+        ImGui_ImplVulkan_Shutdown();
+        mImGuiInitialized = false;
+        return false;
+    }
     // Upload síncrono da fonte agora (fora de frame), em vez de no primeiro
     // NewFrame; usa a queue e espera idle internamente.
-    if (!ImGui_ImplVulkan_CreateFontsTexture()) {
-        SPDLOG_WARN("[Vulkan beta] CreateFontsTexture do ImGui falhou; menu pode ficar sem fonte.");
+    if (!ImGui_ImplVulkan_CreateFontsTexture() || gImGuiVkFailed.load()) {
+        SPDLOG_ERROR("[Vulkan beta] CreateFontsTexture do ImGui falhou.");
+        ImGui_ImplVulkan_Shutdown();
+        mImGuiInitialized = false;
+        return false;
     }
     return true;
 }
@@ -1502,6 +1665,23 @@ void GfxRenderingAPIVulkan::AbortCurrentFrame(bool presentImage) {
     // renderFinished+fence; apresentar e opcional (surface morta nao
     // apresenta). Sem isto o semaforo de acquire fica sinalizado e o
     // proximo vkAcquireNextImageKHR com ele e uso invalido.
+    if (presentImage && mSwapchain != VK_NULL_HANDLE && mCurrentImage < mSwapchainImages.size()) {
+        // Present exige PRESENT_SRC_KHR; sem a transicao o abort viola a
+        // spec e driver estrito pode perder o device.
+        if (!mRecording) {
+            VkCommandBufferBeginInfo beginInfo{};
+            beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            if (vkBeginCommandBuffer(mFrames[mCurrentFrame].commandBuffer, &beginInfo) == VK_SUCCESS) {
+                mRecording = true;
+            }
+        }
+        if (mRecording) {
+            EndOpenPass();
+            TransitionImage(mFrames[mCurrentFrame].commandBuffer, mSwapchainImages[mCurrentImage],
+                            mSwapchainLayouts[mCurrentImage], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+    }
     if (mRecording) {
         EndOpenPass();
         vkEndCommandBuffer(mFrames[mCurrentFrame].commandBuffer);
@@ -1535,6 +1715,10 @@ void GfxRenderingAPIVulkan::AbortCurrentFrame(bool presentImage) {
     }
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &mRenderFinished[mCurrentImage];
+    if (presentImage) {
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &frame.commandBuffer;
+    }
     if (vkQueueSubmit(mGraphicsQueue, 1, &submit, frame.inFlight) != VK_SUCCESS) {
         // Device provavelmente perdido: nao apresentar esperando semaforo
         // que nunca sinaliza.
@@ -1949,16 +2133,29 @@ bool GfxRenderingAPIVulkan::EnsureDrawResources() {
     for (auto& frame : mFrames) {
         // Pool por slot, resetado no StartFrame após a fence: um descriptor
         // set por draw, sem cache de sets.
-        VkDescriptorPoolSize poolSize{};
-        poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        poolSize.descriptorCount = 8192 * 6;
-        VkDescriptorPoolCreateInfo poolInfo{};
-        poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.maxSets = 8192;
-        poolInfo.poolSizeCount = 1;
-        poolInfo.pPoolSizes = &poolSize;
-        if (frame.descriptorPool == VK_NULL_HANDLE &&
-            vkCreateDescriptorPool(mDevice, &poolInfo, nullptr, &frame.descriptorPool) != VK_SUCCESS) {
+        // Pool por slot resetado a cada frame: 2048 draws/frame sobra para
+        // o Fast3D; pool gigante (8192 sets) pode ser recusado por driver
+        // movel e reprovaria o trial inteiro. Retry menor antes de falhar.
+        for (uint32_t maxSets : { 2048u, 512u }) {
+            if (frame.descriptorPool != VK_NULL_HANDLE) {
+                break;
+            }
+            VkDescriptorPoolSize poolSize{};
+            poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            poolSize.descriptorCount = maxSets * 6;
+            VkDescriptorPoolCreateInfo poolInfo{};
+            poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            poolInfo.maxSets = maxSets;
+            poolInfo.poolSizeCount = 1;
+            poolInfo.pPoolSizes = &poolSize;
+            VkResult poolResult = vkCreateDescriptorPool(mDevice, &poolInfo, nullptr, &frame.descriptorPool);
+            if (poolResult != VK_SUCCESS) {
+                frame.descriptorPool = VK_NULL_HANDLE;
+                SPDLOG_WARN("[Vulkan beta] vkCreateDescriptorPool({} sets) falhou (VkResult {}).", maxSets,
+                            (int)poolResult);
+            }
+        }
+        if (frame.descriptorPool == VK_NULL_HANDLE) {
             SPDLOG_ERROR("[Vulkan beta] vkCreateDescriptorPool falhou.");
             return false;
         }
@@ -2631,8 +2828,10 @@ VkPipeline GfxRenderingAPIVulkan::GetOrCreatePipeline(const PipelineKey& key) {
     info.subpass = 0;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(mDevice, mPipelineCache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
-        SPDLOG_ERROR("[Vulkan beta] vkCreateGraphicsPipelines falhou.");
+    VkResult pipelineResult = vkCreateGraphicsPipelines(mDevice, mPipelineCache, 1, &info, nullptr, &pipeline);
+    if (pipelineResult != VK_SUCCESS) {
+        SPDLOG_ERROR("[Vulkan beta] vkCreateGraphicsPipelines falhou (VkResult {}).", (int)pipelineResult);
+        shader->failed = true; // sem repetir/logar a cada draw
         return VK_NULL_HANDLE;
     }
     mPipelineCacheDirty = true;
@@ -2916,8 +3115,10 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
     TargetExtent(mCurrentFrameBuffer, targetW, targetH);
     int32_t scissorX = std::clamp((int32_t)std::floor(sx), 0, (int32_t)targetW);
     int32_t scissorY = std::clamp((int32_t)std::floor(sy), 0, (int32_t)targetH);
-    int32_t scissorW = std::clamp((int32_t)std::ceil(sw), 0, (int32_t)targetW - scissorX);
-    int32_t scissorH = std::clamp((int32_t)std::ceil(sh), 0, (int32_t)targetH - scissorY);
+    int32_t scissorX1 = std::clamp((int32_t)std::ceil(sx + sw), 0, (int32_t)targetW);
+    int32_t scissorY1 = std::clamp((int32_t)std::ceil(sy + sh), 0, (int32_t)targetH);
+    int32_t scissorW = scissorX1 - scissorX;
+    int32_t scissorH = scissorY1 - scissorY;
     if (scissorW <= 0 || scissorH <= 0) {
         return; // scissor vazio/fora da tela: nada a desenhar
     }
@@ -2943,7 +3144,9 @@ void GfxRenderingAPIVulkan::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, s
         } else if (mode == 2) {
             ssdb = -targetHeight / 100.0f;
         }
-        vkCmdSetDepthBias(cmd, 0.0f, 0.0f, ssdb);
+        vkCmdSetDepthBias(cmd, -2.0f, 0.0f, ssdb); // glPolygonOffset(SSDB, -2)
+    } else {
+        vkCmdSetDepthBias(cmd, 0.0f, 0.0f, 0.0f); // dynamic state sempre setado
     }
 
     Fast3DPushConstants push{};
@@ -3065,8 +3268,11 @@ void GfxRenderingAPIVulkan::StartFrame() {
     frame.vertexOffset = 0;
     ProcessRetired(false);
 
-    VkResult result = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX, frame.imageAvailable,
+    VkResult result = vkAcquireNextImageKHR(mDevice, mSwapchain, 1000000000ull, frame.imageAvailable,
                                             VK_NULL_HANDLE, &mCurrentImage);
+    if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+        return; // compositor nao devolveu imagem; tenta no proximo frame
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
         // Fence continua sinalizada (não foi resetada): recriar e tentar uma
         // vez neste frame; surface perdida exige surface nova.
@@ -3078,8 +3284,11 @@ void GfxRenderingAPIVulkan::StartFrame() {
         if (!RecreateSwapchain()) {
             return;
         }
-        result = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX, frame.imageAvailable, VK_NULL_HANDLE,
-                                       &mCurrentImage);
+        result = vkAcquireNextImageKHR(mDevice, mSwapchain, 1000000000ull, frame.imageAvailable,
+                                       VK_NULL_HANDLE, &mCurrentImage);
+        if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+            return;
+        }
     }
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         SPDLOG_ERROR("[Vulkan beta] vkAcquireNextImageKHR falhou (VkResult {}).", (int)result);
@@ -3398,7 +3607,7 @@ bool GfxRenderingAPIVulkan::EnsureFramebufferImages(int fbId) {
     }
     fb.allocWidth = width;
     fb.allocHeight = height;
-    uint32_t samples = std::min(fb.msaaLevel, mMaxSamples);
+    uint32_t samples = std::min(std::min(fb.msaaLevel, mMaxSamples), mMsaaCeiling);
     while (samples > 1 && (samples & (samples - 1)) != 0) {
         samples--; // 3 -> 2, 5-7 -> 4 (sample count precisa ser potencia de 2)
     }
@@ -3416,6 +3625,10 @@ bool GfxRenderingAPIVulkan::EnsureFramebufferImages(int fbId) {
                        fb.colorImage, fb.colorMemory, fb.colorView)) {
         SPDLOG_ERROR("[Vulkan beta] Falha ao criar imagem de cor do framebuffer {} ({}x{}).", fbId, width,
                      height);
+        if (fb.msaaLevel > 1) {
+            fb.msaaLevel /= 2; // degrada e tenta de novo, sem preto permanente
+            return EnsureFramebufferImages(fbId);
+        }
         fb.createFailed = true;
         return false;
     }
@@ -3425,16 +3638,22 @@ bool GfxRenderingAPIVulkan::EnsureFramebufferImages(int fbId) {
                        fb.msaaImage, fb.msaaMemory, fb.msaaView)) {
         SPDLOG_ERROR("[Vulkan beta] Falha ao criar imagem MSAA {}x do framebuffer {}.", samples, fbId);
         DestroyFramebufferImagesNow(fb);
-        fb.createFailed = true;
-        return false;
+        mMsaaCeiling = samples / 2 > 0 ? samples / 2 : 1;
+        fb.msaaLevel = mMsaaCeiling;
+        return EnsureFramebufferImages(fbId);
     }
     fb.msaaLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (fb.hasDepthBuffer &&
         !CreateImage2D(width, height, mDepthFormat, samples,
-                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                           (mDepthTransferSrc ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                        fb.depthImage, fb.depthMemory, fb.depthView)) {
         SPDLOG_ERROR("[Vulkan beta] Falha ao criar depth do framebuffer {}.", fbId);
         DestroyFramebufferImagesNow(fb);
+        if (fb.msaaLevel > 1) {
+            fb.msaaLevel /= 2;
+            return EnsureFramebufferImages(fbId);
+        }
         fb.createFailed = true;
         return false;
     }
@@ -3516,7 +3735,8 @@ bool GfxRenderingAPIVulkan::EnsurePassOpen(int fbId) {
             // Alvo sem depth declarado (ex.: resolvido) sendo desenhado:
             // criar depth agora para o passe do jogo ser compativel.
             if (!CreateImage2D(fb.allocWidth, fb.allocHeight, mDepthFormat, fb.samples,
-                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                   (mDepthTransferSrc ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                                fb.depthImage, fb.depthMemory, fb.depthView)) {
                 SPDLOG_ERROR("[Vulkan beta] Falha ao criar depth sob demanda do framebuffer {}.", fbId);
                 return false;
@@ -3765,6 +3985,9 @@ void GfxRenderingAPIVulkan::ClearFramebuffer(bool color, bool depth) {
         clears[count].clearValue.depthStencil = { 1.0f, 0 };
         count++;
     }
+    VkRect2D fullScissor{};
+    fullScissor.extent = { targetW, targetH };
+    vkCmdSetScissor(mFrames[mCurrentFrame].commandBuffer, 0, 1, &fullScissor);
     VkClearRect rect{};
     rect.rect.offset = { 0, 0 };
     rect.rect.extent = { targetW, targetH };
@@ -3816,6 +4039,9 @@ void* GfxRenderingAPIVulkan::GetFramebufferTextureId(int fbId) {
         fb.imguiDescriptor = ImGui_ImplVulkan_AddTexture(
             mLinearClampSampler != VK_NULL_HANDLE ? mLinearClampSampler : mDummyTexture.sampler, fb.colorView,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (fb.imguiDescriptor == VK_NULL_HANDLE) {
+            return nullptr; // Gui pula a imagem; descriptor nulo crasharia
+        }
         fb.imguiDescriptorView = fb.colorView;
     }
     return (void*)fb.imguiDescriptor;
@@ -3965,7 +4191,13 @@ const uint8_t* GfxRenderingAPIVulkan::ReadbackImage(VkImage image, VkImageLayout
     region.imageOffset = { x, y, 0 };
     region.imageExtent = { width, height, 1 };
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mReadbackBuffer, 1, &region);
-    TransitionImage(cmd, image, current, layout, aspect); // volta ao layout rastreado
+    // newLayout nao pode ser UNDEFINED (VUID): volta para attachment.
+    VkImageLayout backLayout = layout == VK_IMAGE_LAYOUT_UNDEFINED
+                                   ? (aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                                          ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                          : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                   : layout;
+    TransitionImage(cmd, image, current, backLayout, aspect); // volta ao layout rastreado
     vkEndCommandBuffer(cmd);
 
     VkFenceCreateInfo fenceInfo{};
@@ -4065,8 +4297,8 @@ GfxRenderingAPIVulkan::GetPixelDepth(int fb_id, const std::set<std::pair<float, 
     for (const auto& coord : coordinates) {
         result[coord] = 65532;
     }
-    if (coordinates.empty() || !IsInitialized()) {
-        return result;
+    if (coordinates.empty() || !IsInitialized() || !mDepthTransferSrc) {
+        return result; // sem TRANSFER_SRC no depth: longe, como no GLES
     }
     VkImage depthImage = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4140,7 +4372,11 @@ GfxRenderingAPIVulkan::GetPixelDepth(int fb_id, const std::set<std::pair<float, 
     }
     vkCmdCopyImageToBuffer(cmd, depthImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mReadbackBuffer,
                            (uint32_t)regions.size(), regions.data());
-    TransitionImage(cmd, depthImage, current, layout, DepthAspect(mDepthFormat));
+    TransitionImage(cmd, depthImage, current,
+                    layout == VK_IMAGE_LAYOUT_UNDEFINED
+                        ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        : layout,
+                    DepthAspect(mDepthFormat));
     vkEndCommandBuffer(cmd);
 
     VkFenceCreateInfo fenceInfo{};

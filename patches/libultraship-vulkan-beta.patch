@@ -2,10 +2,14 @@ diff --git a/include/fast/backends/gfx_sdl.h b/include/fast/backends/gfx_sdl.h
 index 8958d62..9e00639 100644
 --- a/include/fast/backends/gfx_sdl.h
 +++ b/include/fast/backends/gfx_sdl.h
-@@ -54,6 +54,10 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+@@ -53,7 +53,11 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+-    SDL_Window* mWnd;
++    SDL_Window* mWnd = nullptr; // OCARINA_MOBILE_VULKAN_BETA
      SDL_Rect mCursorClip;
-     SDL_GLContext mCtx;
-     SDL_Renderer* mRenderer;
+-    SDL_GLContext mCtx;
+-    SDL_Renderer* mRenderer;
++    SDL_GLContext mCtx = nullptr; // OCARINA_MOBILE_VULKAN_BETA: Destroy seguro sem contexto GL
++    SDL_Renderer* mRenderer = nullptr;
 +    // OCARINA_MOBILE_VULKAN_BETA (fase 5): GfxRenderingAPIVulkan* como void*
 +    // (sem incluir Vulkan neste header); o Destroy desliga o backend antes
 +    // de destruir a janela SDL, sem depender do Context no fechamento.
@@ -42,7 +46,7 @@ index eb12259..c23e509 100644
  } GuiWindowInitData;
  
 diff --git a/src/fast/Fast3dWindow.cpp b/src/fast/Fast3dWindow.cpp
-index da8adcf..04a405e 100644
+index da8adcf..b7c7824 100644
 --- a/src/fast/Fast3dWindow.cpp
 +++ b/src/fast/Fast3dWindow.cpp
 @@ -12,6 +12,9 @@
@@ -76,7 +80,7 @@ index da8adcf..04a405e 100644
  }
  
  Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui)
-@@ -97,6 +114,22 @@ void Fast3dWindow::Init() {
+@@ -97,6 +114,30 @@ void Fast3dWindow::Init() {
          Ship::Context::GetInstance()->GetConfig()->GetInt("Shortcuts.MouseCapture", Ship::KbScancode::LUS_KB_F2));
  
      InitWindowManager();
@@ -88,18 +92,54 @@ index da8adcf..04a405e 100644
 +        // mostrar OpenGL ES e da para tentar Vulkan de novo depois).
 +        auto* vulkanApi = static_cast<GfxRenderingAPIVulkan*>(mRenderingApi);
 +        if (!vulkanApi->VulkanTrialInit(Ship::Context::GetInstance()->GetName().c_str(), width, height, posX,
-+                                        posY)) {
++                                        posY, isFullscreen)) {
 +            SPDLOG_WARN("[Vulkan beta] Inicializacao falhou; usando OpenGL ES. Motivo no log acima.");
 +            delete mRenderingApi;
 +            mRenderingApi = new GfxRenderingAPIOGL();
++            // Ocarina Mobile: OpenGL ES so nesta abertura; a escolha
++            // Vulkan do launcher NAO e apagada (antes o fallback
++            // persistia OpenGL e parecia que a opcao nem gravou).
 +            SetWindowBackend(Ship::WindowBackend::FAST3D_SDL_OPENGL);
++            auto ocarinaConfig = Ship::Context::GetInstance()->GetConfig();
++            ocarinaConfig->SetInt("Window.Backend.Id",
++                                  static_cast<int>(Ship::WindowBackend::FAST3D_SDL_VULKAN));
++            ocarinaConfig->SetString("Window.Backend.Name", "Vulkan");
++            ocarinaConfig->Save();
 +        }
 +    }
 +#endif
      mInterpreter->Init(mWindowManagerApi, mRenderingApi, Ship::Context::GetInstance()->GetName().c_str(), isFullscreen,
                         width, height, posX, posY);
      mWindowManagerApi->SetFullscreenChangedCallback(OnFullscreenChanged);
-@@ -148,6 +181,13 @@ void Fast3dWindow::InitWindowManager() {
+@@ -128,7 +169,27 @@ uint16_t Fast3dWindow::GetPixelDepth(float x, float y) {
+ }
+ 
+ void Fast3dWindow::InitWindowManager() {
++#ifdef ENABLE_VULKAN
++    // Ocarina Mobile: se Vulkan foi escolhida mas o probe reprovou,
++    // GetWindowBackend devolve OpenGL ES e SetWindowBackend persistiria
++    // OpenGL, apagando a escolha do launcher. OpenGL assume so nesta
++    // abertura; a escolha fica para tentar de novo (e o motivo vai
++    // para vulkan_status.txt/log).
++    {
++        auto ocarinaConfig = Ship::Context::GetInstance()->GetConfig();
++        bool vulkanChosen = ocarinaConfig->GetInt("Window.Backend.Id", -1) ==
++                            static_cast<int>(Ship::WindowBackend::FAST3D_SDL_VULKAN);
++        SetWindowBackend(ocarinaConfig->GetWindowBackend());
++        if (vulkanChosen && GetWindowBackend() != Ship::WindowBackend::FAST3D_SDL_VULKAN) {
++            ocarinaConfig->SetInt("Window.Backend.Id",
++                                  static_cast<int>(Ship::WindowBackend::FAST3D_SDL_VULKAN));
++            ocarinaConfig->SetString("Window.Backend.Name", "Vulkan");
++            ocarinaConfig->Save();
++        }
++    }
++#else
+     SetWindowBackend(Ship::Context::GetInstance()->GetConfig()->GetWindowBackend());
++#endif
+ 
+     switch (GetWindowBackend()) {
+ #ifdef ENABLE_DX11
+@@ -148,6 +209,13 @@ void Fast3dWindow::InitWindowManager() {
              mRenderingApi = new GfxRenderingAPIMetal();
              mWindowManagerApi = new GfxWindowBackendSDL2();
              break;
@@ -114,7 +154,7 @@ index da8adcf..04a405e 100644
          default:
              SPDLOG_ERROR("Could not load the correct rendering backend");
 diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
-index c121331..d38daf9 100644
+index 25e2e74..43c1440 100644
 --- a/src/fast/backends/gfx_sdl2.cpp
 +++ b/src/fast/backends/gfx_sdl2.cpp
 @@ -32,9 +32,17 @@
@@ -160,7 +200,7 @@ index c121331..d38daf9 100644
  #endif
  
      if (use_opengl) {
-@@ -385,11 +402,28 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+@@ -378,11 +395,28 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
  
      if (use_opengl) {
          flags = flags | SDL_WINDOW_OPENGL;
@@ -190,7 +230,7 @@ index c121331..d38daf9 100644
  #ifdef _WIN32
      // Get Windows window handle and use it to subclass the window procedure.
      // Needed to circumvent SDLs DPI scaling problems under windows (original does only scale *sometimes*).
-@@ -408,6 +442,26 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+@@ -401,6 +435,26 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
          posY = 100;
      }
  
@@ -217,7 +257,7 @@ index c121331..d38daf9 100644
      if (use_opengl) {
          SDL_GL_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
  
-@@ -525,7 +579,30 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
+@@ -518,7 +572,30 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
      mOnMouseButtonUp = onMouseButtonUp;
  }
  
@@ -248,7 +288,7 @@ index c121331..d38daf9 100644
  #ifdef __APPLE__
      SDL_GetWindowSize(mWnd, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
  #else
-@@ -580,6 +657,27 @@ void GfxWindowBackendSDL2::OnMouseButtonUp(int btn) const {
+@@ -573,6 +650,27 @@ void GfxWindowBackendSDL2::OnMouseButtonUp(int btn) const {
      }
  }
  
@@ -276,7 +316,7 @@ index c121331..d38daf9 100644
  void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
      Ship::WindowEvent event_impl;
      event_impl.Sdl = { &event };
-@@ -603,10 +701,36 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
+@@ -596,10 +694,36 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
              mMouseWheelX = event.wheel.x;
              mMouseWheelY = event.wheel.y;
              break;
@@ -313,7 +353,7 @@ index c121331..d38daf9 100644
  #ifdef __APPLE__
                      SDL_GetWindowSize(mWnd, &mWindowWidth, &mWindowHeight);
  #else
-@@ -706,6 +830,14 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+@@ -699,6 +823,14 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
  }
  
  void GfxWindowBackendSDL2::SwapBuffersBegin() {
@@ -328,7 +368,7 @@ index c121331..d38daf9 100644
      bool nextVsyncEnabled = Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1);
  
      if (mVsyncEnabled != nextVsyncEnabled) {
-@@ -751,9 +883,20 @@ bool GfxWindowBackendSDL2::IsRunning() {
+@@ -744,9 +876,20 @@ bool GfxWindowBackendSDL2::IsRunning() {
  
  void GfxWindowBackendSDL2::Destroy() {
      // TODO: destroy _any_ resources used by SDL
@@ -385,7 +425,7 @@ index 2d28cd0..ab9c69b 100644
              SetString("Window.Backend.Name", "");
      }
 diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
-index d196f40..7898508 100644
+index 363b40c..1c4531f 100644
 --- a/src/ship/window/gui/Gui.cpp
 +++ b/src/ship/window/gui/Gui.cpp
 @@ -34,6 +34,10 @@
@@ -505,7 +545,7 @@ index d196f40..7898508 100644
              ImGui_ImplSDL2_NewFrame();
              break;
  #ifdef ENABLE_DX11
-@@ -882,6 +950,17 @@ void Gui::ImGuiRenderDrawData(ImDrawData* data) {
+@@ -879,6 +947,17 @@ void Gui::ImGuiRenderDrawData(ImDrawData* data) {
          case WindowBackend::FAST3D_DXGI_DX11:
              ImGui_ImplDX11_RenderDrawData(data);
              break;

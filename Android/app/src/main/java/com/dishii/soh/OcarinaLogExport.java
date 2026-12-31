@@ -148,8 +148,16 @@ public final class OcarinaLogExport {
         sb.append("Mods ativos: ").append(
                 OcarinaData.enabledMods(context).size()).append('\n');
 
-        String lastSession = prefs.getString(
-                OcarinaData.PREF_PERF_LAST_SESSION, null);
+        // O painel roda no processo do jogo (":game"), que morre ao
+        // voltar ao launcher: o resumo vai para arquivo na pasta de
+        // dados (gravado durante a sessao), nao so SharedPreferences.
+        String lastSession = readSmallFile(
+                new File(OcarinaData.dataRoot(context),
+                        "perf_last_session.txt"));
+        if (lastSession == null || lastSession.isEmpty()) {
+            lastSession = prefs.getString(
+                    OcarinaData.PREF_PERF_LAST_SESSION, null);
+        }
         sb.append("\n--- Desempenho (última sessão com painel ligado) ---\n");
         sb.append(lastSession != null && !lastSession.isEmpty()
                 ? lastSession
@@ -157,6 +165,14 @@ public final class OcarinaLogExport {
                         + "Configurações → Gráficos, jogue um pouco e "
                         + "exporte de novo.")
                 .append('\n');
+
+        String vulkanStatus = readSmallFile(
+                new File(OcarinaData.dataRoot(context),
+                        "vulkan_status.txt"));
+        if (vulkanStatus != null && !vulkanStatus.isEmpty()) {
+            sb.append("\n--- Última tentativa Vulkan ---\n")
+                    .append(vulkanStatus.trim()).append('\n');
+        }
 
         sb.append("\n--- Log do motor (últimas ")
                 .append(MAX_ENGINE_LOG_LINES).append(" linhas) ---\n");
@@ -209,6 +225,18 @@ public final class OcarinaLogExport {
      * subpasta logs/ (e na raiz, por segurança) o .log mais recente.
      * Caminhos absolutos são apagados das linhas: sem dado pessoal.
      */
+    private static String readSmallFile(File file) {
+        try {
+            if (!file.isFile() || file.length() > 65536) {
+                return null;
+            }
+            return new String(java.nio.file.Files.readAllBytes(
+                    file.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static String tailEngineLog(Context context) {
         File root = OcarinaData.dataRoot(context);
         File newest = newestLogFile(new File(root, "logs"));

@@ -139,7 +139,43 @@ public class OcarinaPerfPanel extends TextView {
                     speedMin = gameSpeedPercent;
                 }
             }
+            // O processo do jogo morre ao voltar ao launcher; gravar
+            // durante a sessao para o log exportado nao ficar sem dados.
+            if (fpsSamples % 20 == 0) {
+                saveSummary();
+            }
         }
+    }
+
+    private void saveSummary() {
+        if (fpsSamples <= 0) {
+            return;
+        }
+        String summary = String.format(Locale.US,
+                "FPS medio %.1f, minimo %.1f (%d amostras de ~0,5s)",
+                fpsSum / fpsSamples,
+                fpsMin == Float.MAX_VALUE ? 0f : fpsMin,
+                fpsSamples);
+        if (speedSamples > 0) {
+            summary += String.format(Locale.US,
+                    "; velocidade media %.0f%%, minima %.0f%%",
+                    speedSum / speedSamples,
+                    speedMin == Float.MAX_VALUE ? 0f : speedMin);
+        }
+        try {
+            java.io.File file = new java.io.File(
+                    OcarinaData.dataRoot(getContext()),
+                    "perf_last_session.txt");
+            try (java.io.FileOutputStream out =
+                         new java.io.FileOutputStream(file)) {
+                out.write(summary.getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+        OcarinaData.prefs(getContext()).edit()
+                .putString(OcarinaData.PREF_PERF_LAST_SESSION, summary)
+                .apply();
     }
 
     /** Liga/desliga conforme a preferência; custo zero quando desligado. */
@@ -163,22 +199,7 @@ public class OcarinaPerfPanel extends TextView {
     /** Pausa o relógio e grava o resumo da sessão para o log exportado. */
     public void onHostPause() {
         handler.removeCallbacks(updater);
-        if (fpsSamples > 0) {
-            String summary = String.format(Locale.US,
-                    "FPS medio %.1f, minimo %.1f (%d amostras de ~0,5s)",
-                    fpsSum / fpsSamples,
-                    fpsMin == Float.MAX_VALUE ? 0f : fpsMin,
-                    fpsSamples);
-            if (speedSamples > 0) {
-                summary += String.format(Locale.US,
-                        "; velocidade media %.0f%%, minima %.0f%%",
-                        speedSum / speedSamples,
-                        speedMin == Float.MAX_VALUE ? 0f : speedMin);
-            }
-            OcarinaData.prefs(getContext()).edit()
-                    .putString(OcarinaData.PREF_PERF_LAST_SESSION, summary)
-                    .apply();
-        }
+        saveSummary();
     }
 
     public void onHostResume() {

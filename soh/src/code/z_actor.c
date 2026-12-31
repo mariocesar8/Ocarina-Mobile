@@ -2791,12 +2791,15 @@ void Actor_Draw(PlayState* play, Actor* actor) {
     FrameInterpolation_RecordOpenChild(actor, 0);
     OPEN_DISPS(play->state.gfxCtx);
 
-    // Decoracao longe (so zona estendida): reaproveita as luzes ja
-    // ligadas em vez de religar todas as luzes da cena por ator, a
-    // cada quadro interpolado. De perto, caminho normal. O Lights e
-    // sempre criado (barato) porque a sombra recebe esse ponteiro.
+    // Ator longe (so zona estendida, qualquer categoria menos o
+    // jogador): reaproveita as luzes ja ligadas em vez de religar
+    // todas as luzes da cena por ator, a cada quadro interpolado.
+    // Naquela distancia a luz pontual nao muda o visual de forma
+    // perceptivel; a direcional da cena e a mesma. De perto (zona
+    // original), caminho normal. O Lights e sempre criado (barato)
+    // porque a sombra recebe esse ponteiro.
     lights = LightContext_NewLights(&play->lightCtx, play->state.gfxCtx);
-    if (!((actor->category == ACTORCAT_PROP) &&
+    if (!((actor->category != ACTORCAT_PLAYER) &&
           (actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE))) {
         Lights_BindAll(lights, play->lightCtx.listHead,
                        (actor->flags & ACTOR_FLAG_IGNORE_POINTLIGHTS) ? NULL : &actor->world.pos);
@@ -2848,7 +2851,14 @@ void Actor_Draw(PlayState* play, Actor* actor) {
         }
     }
 
-    if (actor->shape.shadowDraw != NULL) {
+    // Ocarina Mobile: ator so na zona estendida nao desenha a sombra
+    // (invisivel naquela distancia; e um desenho transparente a mais
+    // por ator, repetido a cada quadro interpolado, com overdraw no
+    // MSAA). Vale para NPC/inimigo longe tambem, nao so decoracao.
+    // De perto, sombra normal.
+    if (actor->shape.shadowDraw != NULL &&
+        !((actor->category != ACTORCAT_PLAYER) &&
+          (actor->flags & ACTOR_FLAG_OCARINA_EXTENDED_ZONE))) {
         actor->shape.shadowDraw(actor, lights, play);
     }
 

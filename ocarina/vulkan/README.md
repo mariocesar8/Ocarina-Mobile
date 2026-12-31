@@ -7,8 +7,9 @@ automático para OpenGL ES. Estado detalhado das fases 1–5:
 
 ## Como compilar com Vulkan (só quando autorizado)
 
-Por padrão a Vulkan vem **desligada** no build (`OCARINA_ENABLE_VULKAN=OFF`),
-inclusive nos builds automáticos de push em `feature/**`.
+No build atual ela vem **ligada junto** com o OpenGL ES no mesmo APK
+(`ocarinaVulkan=ON` por padrão no Gradle); a escolha é no launcher e o
+OpenGL ES continua o padrão estável.
 
 GitHub Actions (caminho normal):
 
@@ -39,12 +40,14 @@ Nunca tela preta silenciosa por aparelho/driver sem Vulkan:
    launcher): instance com extensões de surface, device com fila gráfica +
    `VK_KHR_swapchain` + formato de depth e logical device real. Reprovou =
    backend nem é oferecido, OpenGL ES assume, motivo no log.
-2. **Trial** (antes de comprometer): janela SDL `SDL_WINDOW_VULKAN` +
-   surface/device/swapchain/render pass/recursos reais e o ImGui Vulkan
-   (init + fonte num contexto descartável, porque o init de verdade só
-   roda dentro do `Gui::Init`, já sem fallback). Falha dura = OpenGL ES
-   na mesma abertura. A opção persistida volta para OpenGL ES
-   (o launcher mostra isso; dá para selecionar Vulkan de novo depois).
+2. **Trial** (antes de comprometer): janela SDL `SDL_WINDOW_VULKAN` em
+   fullscreen (como o GL, estilo final antes da surface), com retry
+   bombeando eventos para surface transitória, surface/device/swapchain
+   (com segunda tentativa simples FIFO/sem transfer se o driver recusar),
+   framebuffer interno MSAA, primeiro frame adquirido/apresentado e o
+   ImGui Vulkan (init + fonte num contexto descartável). Falha dura =
+   OpenGL ES na mesma abertura, sem apagar a escolha do launcher. Cada
+   etapa vai para `vulkan_status.txt`, incluído no exportar log.
 3. **Falha tardia** (depois do trial, último recurso): sem fallback na
    mesma abertura; a opção volta para OpenGL ES na próxima, sem loop de
    tela preta, com erro claro no log.

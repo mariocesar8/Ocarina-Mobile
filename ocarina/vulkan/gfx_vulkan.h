@@ -149,7 +149,8 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     // janela e retorna false — quem chama cai para OpenGL ES na mesma
     // abertura. Se passar, a janela fica guardada (GetWindow) para o
     // gfx_sdl2 reusar em vez de criar outra.
-    bool VulkanTrialInit(const char* gameName, uint32_t width, uint32_t height, int32_t posX, int32_t posY);
+    bool VulkanTrialInit(const char* gameName, uint32_t width, uint32_t height, int32_t posX, int32_t posY,
+                         bool startFullScreen = true);
     SDL_Window* GetWindow() const {
         return mWindow;
     }
@@ -371,6 +372,9 @@ class GfxRenderingAPIVulkan final : public GfxRenderingAPI {
     VkPhysicalDeviceProperties mDeviceProps{};
     VkPhysicalDeviceMemoryProperties mMemoryProps{};
     bool mMirrorClampSupported = false;
+    bool mDepthTransferSrc = false; // formato de depth aceita TRANSFER_SRC (readback)
+    bool mSwapchainDegraded = false; // retry simples: FIFO + minImageCount + so COLOR_ATTACHMENT
+    uint32_t mMsaaCeiling = 8; // teto aprendido: MSAA que falhou nao e tentado de novo
     uint32_t mMaxSamples = 1; // color+depth framebuffer sample counts do device
 
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
