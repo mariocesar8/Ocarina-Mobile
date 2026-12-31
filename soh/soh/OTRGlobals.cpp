@@ -1851,7 +1851,7 @@ extern "C" void Graph_StartFrame() {
 #endif
 }
 
-void RunCommands(Gfx* Commands, const std::vector<std::unordered_map<Mtx*, MtxF>>& mtx_replacements) {
+void RunCommands(Gfx* Commands, const std::vector<std::unordered_map<Mtx*, MtxF>>& mtx_replacements, int fps) {
     auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(OTRGlobals::Instance->context->GetWindow());
 
     if (wnd == nullptr) {
@@ -1867,10 +1867,59 @@ void RunCommands(Gfx* Commands, const std::vector<std::unordered_map<Mtx*, MtxF>
     UIWidgets::Colors themeColor =
         static_cast<UIWidgets::Colors>(CVarGetInteger(CVAR_SETTING("Menu.Theme"), UIWidgets::Colors::LightBlue));
     ImGui::PushStyleColor(ImGuiCol_TitleBgActive, UIWidgets::ColorValues.at(themeColor));
+#ifdef __ANDROID__
+    // Ocarina Mobile: cada quadro interpolado reexecuta a display list
+    // inteira no interpretador (a 60 FPS sao 3 execucoes por quadro de
+    // logica de 20 FPS) e a logica so avanca quando todas terminam.
+    // Numa cena pesada (Vila dos Kokiri em 2x: ~24 ms por execucao), o
+    // quadro de logica levava ~73 ms em vez de 50 ms e o jogo inteiro
+    // rodava a ~67% da velocidade, mesmo o aparelho dando conta de
+    // desenhar a cena. Correcao: se uma execucao intermediaria ja nao
+    // cabe no orcamento do quadro de logica, ela e descartada (o
+    // quadro final, sem interpolacao, sempre desenha). O slowdown
+    // vira menos FPS apresentados, nao jogo em camera lenta. Se o
+    // descarte deixar folga, espera ate o horario do quadro final
+    // para o jogo nao acelerar acima de 100%.
+    const size_t numFrames = mtx_replacements.size();
+    const double slotMs = fps > 0 ? 1000.0 / fps : 0.0;
+    const double budgetMs = slotMs * (double)numFrames;
+    const auto frameStart = std::chrono::steady_clock::now();
+    double lastReplayMs = 0.0;
+    bool skippedAny = false;
+    for (size_t i = 0; i < numFrames; i++) {
+        const bool isFinal = i + 1 == numFrames;
+        if (!isFinal && i > 0 && slotMs > 0.0 && lastReplayMs > slotMs * 1.05) {
+            double elapsedMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStart).count();
+            if (elapsedMs + lastReplayMs > budgetMs - slotMs * 0.5) {
+                skippedAny = true;
+                continue;
+            }
+        }
+        if (isFinal && skippedAny && slotMs > 0.0) {
+            double elapsedMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStart).count();
+            double waitMs = budgetMs - elapsedMs - lastReplayMs;
+            if (waitMs > 0.0) {
+                if (waitMs > slotMs) {
+                    waitMs = slotMs;
+                }
+                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(waitMs));
+            }
+        }
+        intp->mInterpolationIndex = (int)i;
+        const auto replayStart = std::chrono::steady_clock::now();
+        wnd->DrawAndRunGraphicsCommands(Commands, mtx_replacements[i]);
+        lastReplayMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - replayStart).count();
+    }
+#else
+    (void)fps;
     for (const auto& m : mtx_replacements) {
         wnd->DrawAndRunGraphicsCommands(Commands, m);
         intp->mInterpolationIndex++;
     }
+#endif
     ImGui::PopStyleColor();
 }
 
@@ -1929,7 +1978,14 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
         mtx_replacements.emplace_back();
     }
 
-    RunCommands(commands, mtx_replacements);
+#ifdef __ANDROID__
+    // Ocarina Mobile: FPS alvo da interpolacao, para a renderizacao/
+    // resolucao dinamicas detectarem slowdown tambem pelo FPS
+    // apresentado (com o descarte de quadros interpolados atrasados,
+    // a velocidade fica em 100% e so o FPS cai).
+    Ship::Mobile::NoteInterpolationFps(fps);
+#endif
+    RunCommands(commands, mtx_replacements, fps);
 
     last_fps = fps;
     last_update_rate = R_UPDATE_RATE;

@@ -256,11 +256,12 @@ tasks.register("applyLibultrashipAndroidPatch") {
                         "../patches/libultraship-ocarina-game-speed.patch"
             }
         }
-        // Ocarina Mobile: renderizacao dinamica (slowdown sustentado
-        // baixa a distancia pra Original por 30s e restaura a escolha
-        // do usuario, suave). Precisa vir depois do game-speed (usa a
-        // velocidade real da simulacao medida la). Marcador unico:
-        // OCARINA_DYNAMIC_RENDER.
+        // Ocarina Mobile: renderizacao + resolucao dinamicas durante
+        // o jogo (slowdown sustentado baixa a distancia pra Original
+        // e/ou a resolucao um degrau por vez, segura 30s e tenta
+        // voltar ao teto que o usuario escolheu). Precisa vir depois
+        // do game-speed (usa a velocidade real da simulacao medida
+        // la). Marcador unico: OCARINA_DYNAMIC_RENDER.
         if (!mobileFile.text.contains("OCARINA_DYNAMIC_RENDER")) {
             exec {
                 workingDir libultrashipDir
@@ -292,6 +293,20 @@ tasks.register("applyLibultrashipAndroidPatch") {
                 workingDir libultrashipDir
                 commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
                         "../patches/libultraship-ocarina-gl-perf.patch"
+            }
+        }
+        // Ocarina Mobile: mipmaps + anisotropia ate 4x para textura
+        // grande (HD dos mods) e fim dos blits de leitura de
+        // profundidade no OpenGL ES (a leitura ja era compilada fora;
+        // os blits so sincronizavam a GPU todo quadro). Precisa vir
+        // depois do gl-perf (cache de sampler). Marcador unico:
+        // OCARINA_MIPMAP_DEPTH.
+        def glFile = file("${libultrashipDir}/src/fast/backends/gfx_opengl.cpp")
+        if (!glFile.text.contains("OCARINA_MIPMAP_DEPTH")) {
+            exec {
+                workingDir libultrashipDir
+                commandLine "git", "apply", "--ignore-whitespace", "--whitespace=nowarn",
+                        "../patches/libultraship-ocarina-mipmap-depth.patch"
             }
         }
     }

@@ -173,14 +173,14 @@ public class OcarinaPerfPanel extends TextView {
             }
         } catch (Exception ignored) {
         }
-        OcarinaData.prefs(getContext()).edit()
+        OcarinaData.controlsPrefs(getContext()).edit()
                 .putString(OcarinaData.PREF_PERF_LAST_SESSION, summary)
                 .apply();
     }
 
     /** Liga/desliga conforme a preferência; custo zero quando desligado. */
     public void refreshFromPrefs() {
-        boolean enabled = OcarinaData.prefs(getContext())
+        boolean enabled = OcarinaData.controlsPrefs(getContext())
                 .getBoolean(OcarinaData.PREF_PERF_PANEL, false);
         if (enabled == running) {
             setVisibility(enabled ? VISIBLE : GONE);

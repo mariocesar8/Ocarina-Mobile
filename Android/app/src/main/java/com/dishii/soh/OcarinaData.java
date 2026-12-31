@@ -15,11 +15,15 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -88,7 +92,7 @@ public final class OcarinaData {
     public static final String PREF_LAYOUT_V1 = "ocarinaLayoutV1";
     /** Tamanho geral dos botões, em % (70–130, padrão 100). */
     public static final String PREF_CONTROLS_SCALE = "ocarinaControlsScale";
-    /** Opacidade dos botões, em % (40–100, padrão 90). */
+    /** Opacidade dos botões, em % (10–100, padrão 90). */
     public static final String PREF_CONTROLS_OPACITY = "ocarinaControlsOpacity";
     /** Modo do analógico: 0 = flutuante, 1 = fixo, 2 = invisível. */
     public static final String PREF_STICK_MODE = "ocarinaStickMode";
@@ -103,8 +107,6 @@ public final class OcarinaData {
     public static final String PREF_CAMERA_INVERT_Y = "ocarinaCameraInvertY";
     /** Migração única do inverter de câmera/mira (beta 0.2) já aplicada. */
     public static final String PREF_CAMERA_INVERT_MIGRATED = "ocarinaCameraInvertMigratedV2";
-    /** Abrir o editor de layout ao entrar no jogo (consumida na abertura). */
-    public static final String PREF_EDIT_ON_START = "ocarinaEditOnStart";
     /**
      * Visibilidade dos controles touch: 0 = automático (oculta com gamepad
      * físico conectado), 1 = sempre mostrar, 2 = sempre ocultar.
@@ -148,7 +150,7 @@ public final class OcarinaData {
      * launcher e pela MainActivity antes de ler as configurações.
      */
     public static void migrateCameraInvertOnce(Context context) {
-        SharedPreferences prefs = prefs(context);
+        ControlsPrefs prefs = controlsPrefs(context);
         if (prefs.getBoolean(PREF_CAMERA_INVERT_MIGRATED, false)) {
             return;
         }
@@ -159,7 +161,7 @@ public final class OcarinaData {
                 || !setCVarInt(context, "gSettings.Controls.InvertAimingYAxis", 0)) {
             return;
         }
-        SharedPreferences.Editor editor = prefs.edit();
+        ControlsPrefs.Editor editor = prefs.edit();
         if (prefs.contains(PREF_CAMERA_INVERT_Y)) {
             editor.putBoolean(PREF_CAMERA_INVERT_Y,
                     !prefs.getBoolean(PREF_CAMERA_INVERT_Y, false));
@@ -174,7 +176,7 @@ public final class OcarinaData {
      * AUTOMÁTICO.
      */
     public static int getControlsVisibilityMode(Context context) {
-        SharedPreferences prefs = prefs(context);
+        ControlsPrefs prefs = controlsPrefs(context);
         if (prefs.contains(PREF_CONTROLS_VISIBILITY)) {
             int mode = prefs.getInt(PREF_CONTROLS_VISIBILITY,
                     CONTROLS_VISIBILITY_AUTO);
@@ -197,7 +199,7 @@ public final class OcarinaData {
      * fixo -> 1) e grava a nova. Sem nenhuma das duas, padrão flutuante.
      */
     public static int getStickMode(Context context) {
-        SharedPreferences prefs = prefs(context);
+        ControlsPrefs prefs = controlsPrefs(context);
         if (prefs.contains(PREF_STICK_MODE)) {
             int mode = prefs.getInt(PREF_STICK_MODE, STICK_MODE_FLOATING);
             return mode >= STICK_MODE_FLOATING && mode <= STICK_MODE_INVISIBLE
@@ -227,6 +229,287 @@ public final class OcarinaData {
     public static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
+
+    // ------------------------------------------ Preferências dos controles
+    // Launcher e jogo rodam em processos diferentes (o jogo é ":game",
+    // ver AndroidManifest) e SharedPreferences guarda uma cópia em
+    // memória por processo, sem reler o arquivo: o que o launcher
+    // gravava (opacidade, tema, analógico, área, sensibilidade,
+    // tamanho, layout...) não chegava ao processo do jogo já aberto —
+    // refreshFromPrefs relia a cópia velha — e, pior, qualquer escrita
+    // do jogo regravava o arquivo inteiro a partir da cópia velha,
+    // apagando a mudança do launcher. Por isso as opções de controles
+    // (e as vizinhas que cruzam os dois processos: vibração e painel
+    // de desempenho) vivem num arquivo próprio, lido fresco do disco a
+    // cada leitura e gravado de forma síncrona e atômica (temporário +
+    // rename, com trava entre processos). apply() aqui também é
+    // síncrono de propósito: quando a chamada volta, o outro processo
+    // já enxerga o valor novo.
+    //
+    // Na primeira leitura o arquivo é criado a partir dos valores que
+    // já existiam no SharedPreferences antigo (migração única, sem
+    // apagar nada de lá); depois disso o arquivo próprio é a fonte da
+    // verdade e o SharedPreferences continua só com o restante
+    // (pasta de dados, vídeo/música do launcher etc.).
+    private static final String CONTROLS_FILE_NAME = "ocarina_controls.json";
+    private static final String[] CONTROLS_KEYS = {
+            PREF_TOUCH_CONTROLS_DISABLED, PREF_TOUCH_FACE_BUTTON_LAYOUT,
+            PREF_TOUCH_LEFT_STICK_FLOATING, "controlsVisible",
+            PREF_CONTROLS_THEME, PREF_LAYOUT_V1, PREF_CONTROLS_SCALE,
+            PREF_CONTROLS_OPACITY, PREF_STICK_MODE, PREF_STICK_AREA,
+            PREF_CAMERA_SENSITIVITY, PREF_CAMERA_INVERT_Y,
+            PREF_CAMERA_INVERT_MIGRATED, PREF_CONTROLS_VISIBILITY,
+            PREF_GAMEPAD_RUMBLE, PREF_PERF_PANEL, PREF_PERF_LAST_SESSION,
+    };
+    private static final Object CONTROLS_LOCK = new Object();
+
+    /** Preferências dos controles: mesmo jeitão do SharedPreferences. */
+    public static ControlsPrefs controlsPrefs(Context context) {
+        return new ControlsPrefs(context);
+    }
+
+    public static final class ControlsPrefs {
+        private final Context context;
+
+        private ControlsPrefs(Context context) {
+            this.context = context.getApplicationContext();
+        }
+
+        public boolean contains(String key) {
+            return readControls(context).containsKey(key);
+        }
+
+        public int getInt(String key, int defaultValue) {
+            Object value = readControls(context).get(key);
+            return value instanceof Number
+                    ? ((Number) value).intValue() : defaultValue;
+        }
+
+        public boolean getBoolean(String key, boolean defaultValue) {
+            Object value = readControls(context).get(key);
+            return value instanceof Boolean
+                    ? (Boolean) value : defaultValue;
+        }
+
+        public String getString(String key, String defaultValue) {
+            Object value = readControls(context).get(key);
+            return value instanceof String ? (String) value : defaultValue;
+        }
+
+        public Editor edit() {
+            return new Editor(context);
+        }
+
+        public static final class Editor {
+            private final Context context;
+            private final Map<String, Object> changes = new LinkedHashMap<>();
+            private final HashSet<String> removals = new HashSet<>();
+
+            private Editor(Context context) {
+                this.context = context;
+            }
+
+            public Editor putInt(String key, int value) {
+                changes.put(key, value);
+                removals.remove(key);
+                return this;
+            }
+
+            public Editor putBoolean(String key, boolean value) {
+                changes.put(key, value);
+                removals.remove(key);
+                return this;
+            }
+
+            public Editor putString(String key, String value) {
+                if (value == null) {
+                    return remove(key);
+                }
+                changes.put(key, value);
+                removals.remove(key);
+                return this;
+            }
+
+            public Editor remove(String key) {
+                changes.remove(key);
+                removals.add(key);
+                return this;
+            }
+
+            /** Síncrono (ver comentário acima): grava antes de voltar. */
+            public void apply() {
+                commit();
+            }
+
+            public boolean commit() {
+                return writeControls(context, changes, removals);
+            }
+        }
+    }
+
+    private static File controlsFile(Context context) {
+        return new File(context.getFilesDir(), CONTROLS_FILE_NAME);
+    }
+
+    /**
+     * Leitura fresca do disco (sem cache): é o que faz a mudança do
+     * launcher valer no jogo já aberto e vice-versa. O rename atômico
+     * da escrita garante que nunca se lê um arquivo pela metade.
+     */
+    private static Map<String, Object> readControls(Context context) {
+        File file = controlsFile(context);
+        if (file.isFile()) {
+            return parseControlsFile(file);
+        }
+        // Primeira vez: migra do SharedPreferences antigo, com trava
+        // para launcher e jogo não migrarem ao mesmo tempo.
+        synchronized (CONTROLS_LOCK) {
+            return withControlsFileLock(context, () -> {
+                if (file.isFile()) {
+                    return parseControlsFile(file);
+                }
+                Map<String, Object> migrated = migrateControlsFromLegacy(context);
+                writeControlsFile(context, migrated);
+                return migrated;
+            });
+        }
+    }
+
+    private static boolean writeControls(Context context,
+                                         Map<String, Object> changes,
+                                         HashSet<String> removals) {
+        synchronized (CONTROLS_LOCK) {
+            Boolean ok = withControlsFileLock(context, () -> {
+                // Relê fresco e só então aplica as mudanças: uma escrita
+                // nunca apaga o que o outro processo gravou nesse meio
+                // tempo (era o defeito do SharedPreferences entre
+                // processos).
+                File file = controlsFile(context);
+                Map<String, Object> values = file.isFile()
+                        ? parseControlsFile(file)
+                        : migrateControlsFromLegacy(context);
+                for (String key : removals) {
+                    values.remove(key);
+                }
+                values.putAll(changes);
+                return writeControlsFile(context, values);
+            });
+            return ok != null && ok;
+        }
+    }
+
+    private interface ControlsLockedWork<T> {
+        T run();
+    }
+
+    /** Trava entre processos (launcher x ":game") via arquivo de trava. */
+    private static <T> T withControlsFileLock(Context context,
+                                              ControlsLockedWork<T> work) {
+        File lockFile = new File(context.getFilesDir(),
+                CONTROLS_FILE_NAME + ".lock");
+        RandomAccessFile raf = null;
+        FileLock lock = null;
+        try {
+            raf = new RandomAccessFile(lockFile, "rw");
+            lock = raf.getChannel().lock();
+        } catch (Exception e) {
+            // Sem trava ainda é melhor gravar/ler do que perder a
+            // configuração; a janela de corrida é mínima.
+            Log.w(TAG, "Trava das preferências de controles falhou", e);
+        }
+        try {
+            return work.run();
+        } finally {
+            try {
+                if (lock != null) {
+                    lock.release();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                if (raf != null) {
+                    raf.close();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static Map<String, Object> migrateControlsFromLegacy(
+            Context context) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        Map<String, ?> legacy = prefs(context).getAll();
+        for (String key : CONTROLS_KEYS) {
+            Object value = legacy.get(key);
+            if (value instanceof Integer || value instanceof Boolean
+                    || value instanceof String) {
+                values.put(key, value);
+            }
+        }
+        return values;
+    }
+
+    private static Map<String, Object> parseControlsFile(File file) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        try {
+            String text;
+            try (InputStream in = new FileInputStream(file)) {
+                text = new String(readAllBytes(in, 1024 * 1024),
+                        StandardCharsets.UTF_8);
+            }
+            JSONObject root = new JSONObject(text);
+            Iterator<String> keys = root.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                Object value = root.opt(key);
+                if (value instanceof Number || value instanceof Boolean
+                        || value instanceof String) {
+                    values.put(key, value);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Preferências de controles ilegíveis; "
+                    + "usando padrões.", e);
+        }
+        return values;
+    }
+
+    /** Escrita atômica: temporário no mesmo diretório + fsync + rename. */
+    private static boolean writeControlsFile(Context context,
+                                             Map<String, Object> values) {
+        File file = controlsFile(context);
+        File tmp = new File(context.getFilesDir(), CONTROLS_FILE_NAME
+                + ".tmp." + android.os.Process.myPid());
+        try {
+            JSONObject root = new JSONObject();
+            for (Map.Entry<String, Object> entry : values.entrySet()) {
+                root.put(entry.getKey(), entry.getValue());
+            }
+            byte[] bytes = root.toString().getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(bytes);
+                out.flush();
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(file)) {
+                // Rename não deveria falhar no mesmo diretório; se
+                // falhar, grava direto para não perder a configuração.
+                try (FileOutputStream out = new FileOutputStream(file)) {
+                    out.write(bytes);
+                    out.flush();
+                    out.getFD().sync();
+                }
+                tmp.delete();
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Não foi possível gravar as preferências "
+                    + "de controles.", e);
+            tmp.delete();
+            return false;
+        }
+    }
+
 
     /**
      * Resolve a pasta de dados, migrando a pasta antiga "SOH" para

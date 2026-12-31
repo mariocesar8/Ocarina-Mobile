@@ -1,7 +1,6 @@
 package com.dishii.soh;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
@@ -294,7 +293,7 @@ public final class OcarinaGamepadSettings {
                 "gSettings.Controls.InvertAimingXAxis", 0);
 
         // Vibração: pref do app, checada no startRumble da MainActivity.
-        SharedPreferences prefs = OcarinaData.prefs(context);
+        OcarinaData.ControlsPrefs prefs = OcarinaData.controlsPrefs(context);
         LinearLayout rumbleRow = new LinearLayout(context);
         rumbleRow.setOrientation(LinearLayout.HORIZONTAL);
         rumbleRow.setGravity(Gravity.CENTER_VERTICAL);

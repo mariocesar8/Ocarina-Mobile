@@ -2,7 +2,6 @@ package com.dishii.soh;
 
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.os.Build;
 
@@ -124,7 +123,7 @@ public final class OcarinaLogExport {
         sb.append("Volume principal: ").append(OcarinaData.getCVarInt(
                 context, "gSettings.Volume.Master", 100)).append("%\n");
 
-        SharedPreferences prefs = OcarinaData.prefs(context);
+        OcarinaData.ControlsPrefs prefs = OcarinaData.controlsPrefs(context);
         sb.append("Tema dos controles: ").append(
                 prefs.getInt(OcarinaData.PREF_CONTROLS_THEME,
                         OcarinaData.CONTROLS_THEME_ZELDA)

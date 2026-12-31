@@ -108,6 +108,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Ocarina Mobile: editor de layout dos controles direto do
+             launcher, sem iniciar o jogo. Mesmo processo do launcher;
+             reaproveita o overlay/editor do jogo sobre fundo neutro. -->
+        <activity android:name="ControlsEditorActivity"
+            android:label="Editar controles"
+            android:exported="false"
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden"
+            />
+
         <!-- O jogo roda em processo proprio (":game"): ao voltar ao
              launcher o processo do jogo encerra de verdade, entao a
              proxima abertura e sempre um motor novo lendo a

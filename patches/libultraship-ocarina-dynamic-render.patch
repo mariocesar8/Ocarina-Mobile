@@ -1,94 +1,312 @@
+diff --git a/include/ship/port/mobile/MobileImpl.h b/include/ship/port/mobile/MobileImpl.h
+index c16d525..f763377 100644
+--- a/include/ship/port/mobile/MobileImpl.h
++++ b/include/ship/port/mobile/MobileImpl.h
+@@ -30,7 +30,10 @@ class Mobile {
+     // com a taxa original daquele frame (60 / R_UPDATE_RATE, ex.: 20
+     // na gameplay, 60 em menus). Nao deriva do FPS de renderizacao:
+     // com interpolacao o FPS pode estar alto e a simulacao lenta.
+-    static void NoteLogicFrame(int originalFps);
++    static void NoteLogicFrame(int originalFps);
++    // OCARINA_DYNAMIC_RENDER/RESOLUTION: FPS alvo da interpolacao,
++    // para detectar slowdown pelo FPS apresentado tambem.
++    static void NoteInterpolationFps(int fps);
+     // OCARINA_GEAR_PANEL: mini-painel da engrenagem do overlay touch.
+     // Pausa o jogo congelando o loop de frames (WaitWhileGearPanelPaused,
+     // chamado no Graph_StartFrame) e aplica o volume principal do slider
+@@ -45,4 +48,15 @@ class Mobile {
+     static bool IsTouchItemButtonHeld();
+ #endif
+ };
++
++#ifdef __ANDROID__
++// OCARINA_DYNAMIC_RENDER/RESOLUTION (Ocarina Mobile): multiplicadores
++// efetivos durante o jogo. A escolha do usuario e o teto; no slowdown
++// a distancia baixa pra Original e a resolucao desce um degrau por
++// vez, seguram 30s e tentam voltar ao teto. Ver MobileImpl.cpp.
++extern "C" float OcarinaEffectiveDrawDistanceMultiplier(int userMultiplier,
++                                                        int dynamicEnabled);
++extern "C" float OcarinaEffectiveResolutionMultiplier(float userResolution,
++                                                      int dynamicEnabled);
++#endif
+ }; // namespace Ship
+diff --git a/src/ship/port/mobile/MobileImpl.cpp b/src/ship/port/mobile/MobileImpl.cpp
+index 9c69c0c..5b2a8f9 100644
 --- a/src/ship/port/mobile/MobileImpl.cpp
 +++ b/src/ship/port/mobile/MobileImpl.cpp
-@@ -337,6 +337,91 @@
+@@ -291,6 +291,15 @@ void Ship::Mobile::SetDoActionLabel(int action) {
+     sLastDoAction = action;
+ }
+ 
++// OCARINA_DYNAMIC_RENDER/RESOLUTION: medidas compartilhadas do
++// slowdown (preenchidas por NoteLogicFrame, NoteInterpolationFps e
++// ReportFrameStats, todas na thread do jogo).
++static float sPresentedFps = -1.0f;
++static double sPresentedAt = 0.0;
++static double sSpeedAt = 0.0;
++static int sTargetFps = 0;
++static int sOriginalFps = 0;
++
+ // OCARINA_GAME_SPEED (Ocarina Mobile): velocidade real da simulacao.
+ // Cada frame de logica avanca o tempo do jogo em 1/originalFps segundo
+ // (gameplay: 1/20s; menus: 1/60s). Somando esse avanco numa janela de
+@@ -306,6 +315,7 @@ void Ship::Mobile::NoteLogicFrame(int originalFps) {
+     if (originalFps <= 0) {
+         return;
+     }
++    sOriginalFps = originalFps;
+     static Uint64 sWindowStart = 0;
+     static double sGameSeconds = 0.0;
+     Uint64 now = SDL_GetPerformanceCounter();
+@@ -332,16 +342,229 @@ void Ship::Mobile::NoteLogicFrame(int originalFps) {
+         sGameSpeedPercent = sGameSpeedPercent < 0.0f
+                                 ? speed
+                                 : sGameSpeedPercent * 0.5f + speed * 0.5f;
++        sSpeedAt = (double)now / (double)SDL_GetPerformanceFrequency();
+         sWindowStart = now;
+         sGameSeconds = 0.0;
      }
  }
  
-+// OCARINA_DYNAMIC_RENDER (Ocarina Mobile): renderizacao dinamica.
-+// Com a opcao ligada no launcher (gEnhancements.DynamicRenderDistance)
-+// e distancia aumentada escolhida (2x/3x/5x), slowdown sustentado
-+// (velocidade real da simulacao abaixo de 90% por pelo menos 1s, a
-+// mesma medida do painel) baixa o multiplicador efetivo suavemente
-+// ate 1 (Original) em ~1,5s, segura 30s no Original e restaura a
-+// escolha do usuario suavemente em ~2,5s. Sem corte seco: o
-+// multiplicador e float e os atores da borda entram/saem aos poucos.
-+// A escolha do usuario nunca e alterada; so o multiplicador efetivo
-+// devolvido ao jogo (z_actor e overlays de arvores/grupos). Chamado
-+// varias vezes por quadro: o avanco e pelo relogio, nao por chamada.
++// OCARINA_DYNAMIC_RENDER + OCARINA_DYNAMIC_RESOLUTION (Ocarina
++// Mobile): renderizacao e resolucao dinamicas DURANTE o jogo.
++// Slowdown sustentado (velocidade da simulacao abaixo de 90% OU FPS
++// apresentado abaixo de 85% do alvo da interpolacao, por 1,5s, em
++// gameplay) baixa, na hora e sem reiniciar:
++// - distancia de renderizacao: suave ate Original (1x), se a opcao
++//   "Renderizacao dinamica" estiver ligada e o usuario tiver
++//   escolhido distancia maior;
++// - resolucao interna: um degrau por vez (200 -> 150 -> 100 -> 75
++//   -> 50%), se a opcao "Resolucao dinamica" estiver ligada. Se o
++//   slowdown continuar 2s depois do degrau, desce mais um, ate 50%.
++// A configuracao baixa segura 30 segundos (contados da ultima
++// descida) e depois tenta subir de volta ao que o usuario escolheu
++// (a escolha dele e o teto; nunca e alterada). Se o slowdown voltar,
++// desce de novo; a cada 30s tenta subir. A resolucao muda em tempo
++// real pelo mecanismo que o motor ja usa ao redimensionar a janela:
++// Gui::CalculateGameViewport recalcula as dimensoes internas todo
++// quadro a partir do multiplicador e o StartFrame redimensiona o
++// framebuffer do jogo no mesmo quadro, sem tela preta.
++void Ship::Mobile::NoteInterpolationFps(int fps) {
++    sTargetFps = fps;
++}
++
++static double OcarinaNowSeconds() {
++    return (double)SDL_GetPerformanceCounter() /
++           (double)SDL_GetPerformanceFrequency();
++}
++
++static bool OcarinaIsSlow(double now) {
++    // So em gameplay (taxa original 20); menu/titulo nao baixa nada.
++    if (sOriginalFps <= 0 || sOriginalFps > 20) {
++        return false;
++    }
++    if (sGameSpeedPercent >= 0.0f && sGameSpeedPercent < 90.0f &&
++        now - sSpeedAt < 2.0) {
++        return true;
++    }
++    // Com o descarte de quadros interpolados atrasados, a velocidade
++    // fica em 100% e quem cai e o FPS apresentado.
++    if (sTargetFps > 0 && sPresentedFps >= 0.0f &&
++        sPresentedFps < 0.85f * (float)sTargetFps &&
++        now - sPresentedAt < 2.0) {
++        return true;
++    }
++    return false;
++}
++
++static const float kOcarinaResSteps[] = { 2.0f, 1.5f, 1.0f, 0.75f, 0.5f };
++static const int kOcarinaResStepCount = 5;
++
++static int OcarinaResStepIndex(float userRes) {
++    int best = 2;
++    float bestDiff = 1e9f;
++    for (int i = 0; i < kOcarinaResStepCount; i++) {
++        float diff = userRes - kOcarinaResSteps[i];
++        if (diff < 0.0f) {
++            diff = -diff;
++        }
++        if (diff < bestDiff) {
++            bestDiff = diff;
++            best = i;
++        }
++    }
++    return best;
++}
++
++// Estado compartilhado: as duas entradas (distancia, chamada pelo
++// jogo; resolucao, chamada pelo Gui a cada quadro apresentado)
++// avancam a mesma maquina pelo relogio, sem avancar em dobro.
++static float sDynUserDist = 1.0f;
++static int sDynDistEnabled = 0;
++static float sDynUserRes = 1.0f;
++static int sDynResEnabled = 0;
++static float sDynEffDist = 1.0f;
++static float sDynEffRes = 1.0f;
++static int sDynState = 0; // 0 normal, 1 baixo (segurando), 2 voltando
++static int sDynDepth = 0; // degraus de resolucao abaixo do usuario
++static double sDynSlowSince = -1.0;
++static double sDynHoldUntil = 0.0;
++static double sDynLastStepAt = 0.0;
++static double sDynLastAdvance = 0.0;
++static double sDynFirstAdvance = 0.0;
++
++static void OcarinaDynamicAdvance() {
++    double now = OcarinaNowSeconds();
++    if (sDynFirstAdvance == 0.0) {
++        sDynFirstAdvance = now;
++        sDynEffDist = sDynUserDist;
++        sDynEffRes = sDynUserRes;
++    }
++    double dt = sDynLastAdvance > 0.0 ? now - sDynLastAdvance : 0.0;
++    if (dt < 0.0 || dt > 1.0) {
++        // Pausa/segundo plano: nao conta o tempo parado como
++        // slowdown sustentado.
++        sDynSlowSince = -1.0;
++    }
++    if (dt < 0.0 || dt > 0.25) {
++        dt = 0.0; // nao avanca a distancia de uma vez apos pausa
++    }
++    sDynLastAdvance = now;
++
++    int userStep = OcarinaResStepIndex(sDynUserRes);
++    bool canLowerDist = sDynDistEnabled && sDynUserDist > 1.0f;
++    bool canLowerRes = sDynResEnabled && userStep < kOcarinaResStepCount - 1;
++    if (!canLowerDist && !canLowerRes) {
++        sDynState = 0;
++        sDynDepth = 0;
++        sDynSlowSince = -1.0;
++        sDynEffDist = sDynUserDist;
++        sDynEffRes = sDynUserRes;
++        return;
++    }
++
++    // Carencia inicial: abertura/carregamento nao baixa nada.
++    bool slow = now - sDynFirstAdvance > 3.0 && OcarinaIsSlow(now);
++
++    switch (sDynState) {
++        case 0: { // normal: vigia o slowdown
++            sDynDepth = 0;
++            sDynEffDist = sDynUserDist;
++            if (!slow) {
++                sDynSlowSince = -1.0;
++            } else if (sDynSlowSince < 0.0) {
++                sDynSlowSince = now;
++            } else if (now - sDynSlowSince >= 1.5) {
++                sDynState = 1;
++                sDynDepth = 1;
++                sDynSlowSince = -1.0;
++                sDynLastStepAt = now;
++                sDynHoldUntil = now + 30.0;
++            }
++            break;
++        }
++        case 1: { // baixo: um degrau por vez se continuar lento
++            if (slow && canLowerRes && now - sDynLastStepAt >= 2.0 &&
++                userStep + sDynDepth < kOcarinaResStepCount - 1) {
++                sDynDepth++;
++                sDynLastStepAt = now;
++                sDynHoldUntil = now + 30.0;
++            } else if (now >= sDynHoldUntil) {
++                // 30s na configuracao baixa: tenta subir pro teto
++                // que o usuario escolheu.
++                sDynState = 2;
++                sDynDepth = 0;
++            }
++            break;
++        }
++        default: { // voltando: distancia suave, resolucao direta
++            if (!canLowerDist || sDynEffDist >= sDynUserDist) {
++                sDynState = 0;
++                sDynSlowSince = -1.0;
++            }
++            break;
++        }
++    }
++
++    // Distancia efetiva: suave pra baixo (~1,5s) e pra cima (~2,5s),
++    // sem corte seco; os atores da borda entram/saem aos poucos.
++    float distTarget = (sDynState == 1 && canLowerDist) ? 1.0f : sDynUserDist;
++    if (!canLowerDist) {
++        sDynEffDist = sDynUserDist;
++    } else if (sDynEffDist > distTarget) {
++        sDynEffDist -= (sDynUserDist - 1.0f) * (float)(dt / 1.5);
++        if (sDynEffDist < distTarget) {
++            sDynEffDist = distTarget;
++        }
++    } else if (sDynEffDist < distTarget) {
++        sDynEffDist += (sDynUserDist - 1.0f) * (float)(dt / 2.5);
++        if (sDynEffDist > distTarget) {
++            sDynEffDist = distTarget;
++        }
++    }
++    if (sDynEffDist < 1.0f) {
++        sDynEffDist = 1.0f;
++    } else if (sDynEffDist > sDynUserDist) {
++        sDynEffDist = sDynUserDist;
++    }
++
++    // Resolucao efetiva: degrau atual (teto do usuario menos a
++    // profundidade), nunca acima do que o usuario escolheu.
++    if (!canLowerRes || sDynState != 1) {
++        sDynEffRes = sDynUserRes;
++    } else {
++        int idx = userStep + sDynDepth;
++        if (idx > kOcarinaResStepCount - 1) {
++            idx = kOcarinaResStepCount - 1;
++        }
++        sDynEffRes = kOcarinaResSteps[idx];
++        if (sDynEffRes > sDynUserRes) {
++            sDynEffRes = sDynUserRes;
++        }
++    }
++}
++
 +extern "C" float OcarinaEffectiveDrawDistanceMultiplier(int userMultiplier,
 +                                                        int dynamicEnabled) {
-+    static float sEffective = -1.0f;   // multiplicador efetivo atual
-+    static double sLastCall = 0.0;     // relogio da ultima chamada
-+    static double sSlowSince = -1.0;   // desde quando esta lento
-+    static double sHoldUntil = 0.0;    // fim dos 30s no Original
-+    static int sState = 0;             // 0 normal, 1 baixando, 2 segurando, 3 voltando
++    sDynUserDist = userMultiplier < 1 ? 1.0f : (float)userMultiplier;
++    sDynDistEnabled = dynamicEnabled;
++    OcarinaDynamicAdvance();
++    return sDynEffDist;
++}
 +
-+    float user = userMultiplier < 1 ? 1.0f : (float)userMultiplier;
-+    double now = (double)SDL_GetPerformanceCounter() /
-+                 (double)SDL_GetPerformanceFrequency();
-+    double dt = sLastCall > 0.0 ? now - sLastCall : 0.0;
-+    if (dt < 0.0 || dt > 0.25) {
-+        dt = 0.0; // pausa/segundo plano: nao avanca de uma vez
-+    }
-+    sLastCall = now;
-+
-+    if (!dynamicEnabled || user <= 1.0f) {
-+        sState = 0;
-+        sSlowSince = -1.0;
-+        sEffective = user;
-+        return user;
-+    }
-+    if (sEffective < 0.0f) {
-+        sEffective = user;
-+    }
-+
-+    switch (sState) {
-+        case 0: { // normal: vigia a velocidade
-+            sEffective = user;
-+            bool slow = sGameSpeedPercent >= 0.0f && sGameSpeedPercent < 90.0f;
-+            if (!slow) {
-+                sSlowSince = -1.0;
-+            } else if (sSlowSince < 0.0) {
-+                sSlowSince = now;
-+            } else if (now - sSlowSince >= 1.0) {
-+                sState = 1;
-+                sSlowSince = -1.0;
-+            }
-+            break;
-+        }
-+        case 1: { // baixando suave ate o Original (~1,5s)
-+            sEffective -= (user - 1.0f) * (float)(dt / 1.5);
-+            if (sEffective <= 1.0f) {
-+                sEffective = 1.0f;
-+                sHoldUntil = now + 30.0;
-+                sState = 2;
-+            }
-+            break;
-+        }
-+        case 2: { // 30s no Original
-+            sEffective = 1.0f;
-+            if (now >= sHoldUntil) {
-+                sState = 3;
-+            }
-+            break;
-+        }
-+        default: { // voltando suave pra escolha do usuario (~2,5s)
-+            sEffective += (user - 1.0f) * (float)(dt / 2.5);
-+            if (sEffective >= user) {
-+                sEffective = user;
-+                sState = 0;
-+            }
-+            break;
-+        }
-+    }
-+    if (sEffective < 1.0f) {
-+        sEffective = 1.0f;
-+    } else if (sEffective > user) {
-+        sEffective = user;
-+    }
-+    return sEffective;
++extern "C" float OcarinaEffectiveResolutionMultiplier(float userResolution,
++                                                      int dynamicEnabled) {
++    sDynUserRes = userResolution > 0.0f ? userResolution : 1.0f;
++    sDynResEnabled = dynamicEnabled;
++    OcarinaDynamicAdvance();
++    return sDynEffRes;
 +}
 +
  // OCARINA_PERF_STATS (Ocarina Mobile): reporta FPS/tempo de frame reais
  // (quadros apresentados contados no SwapBuffersBegin) e a velocidade
  // da simulacao (OCARINA_GAME_SPEED) para o painel de desempenho no
+ // Java. Chamado no maximo ~2x por segundo.
+ void Ship::Mobile::ReportFrameStats(float fps, float frameMs) {
++    sPresentedFps = fps;
++    sPresentedAt = OcarinaNowSeconds();
+     JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+     if (env == nullptr) {
+         return;
+diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
+index d196f40..7e61d76 100644
+--- a/src/ship/window/gui/Gui.cpp
++++ b/src/ship/window/gui/Gui.cpp
+@@ -678,6 +678,17 @@ void Gui::CalculateGameViewport() {
+     mainPos.x -= mTemporaryWindowPos.x;
+     mainPos.y -= mTemporaryWindowPos.y;
+     ImVec2 size = ImGui::GetContentRegionAvail();
++#ifdef __ANDROID__
++    // OCARINA_DYNAMIC_RESOLUTION: multiplicador efetivo da resolucao
++    // interna neste quadro (teto = escolha do usuario; no slowdown
++    // desce um degrau por vez, segura 30s e tenta voltar). As
++    // dimensoes sao recalculadas logo abaixo e o StartFrame do
++    // interpretador redimensiona o framebuffer no mesmo quadro:
++    // muda durante o jogo, sem reiniciar e sem tela preta.
++    mInterpreter.lock()->mCurDimensions.internal_mul = OcarinaEffectiveResolutionMultiplier(
++        Ship::Context::GetInstance()->GetConsoleVariables()->GetFloat("gSettings.InternalResolution", 1.0f),
++        Ship::Context::GetInstance()->GetConsoleVariables()->GetInteger("gEnhancements.DynamicResolution", 0));
++#endif
+     mInterpreter.lock()->mCurDimensions.width = (uint32_t)(size.x * mInterpreter.lock()->mCurDimensions.internal_mul);
+     mInterpreter.lock()->mCurDimensions.height = (uint32_t)(size.y * mInterpreter.lock()->mCurDimensions.internal_mul);
+     mInterpreter.lock()->mGameWindowViewport.x = (int16_t)mainPos.x;

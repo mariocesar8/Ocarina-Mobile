@@ -1,0 +1,132 @@
+diff --git a/include/fast/backends/gfx_opengl.h b/include/fast/backends/gfx_opengl.h
+index 6398476..45b3ed5 100644
+--- a/include/fast/backends/gfx_opengl.h
++++ b/include/fast/backends/gfx_opengl.h
+@@ -64,6 +64,10 @@ struct TextureInfo {
+     int32_t samplerFilter = -1;
+     uint32_t samplerWrapS = 0xFFFFFFFFu;
+     uint32_t samplerWrapT = 0xFFFFFFFFu;
++    // OCARINA_MIPMAP_DEPTH: esta textura tem mipmaps gerados (so
++    // texturas grandes, ex.: HD dos mods). Invalidado junto do cache
++    // de sampler ao criar/apagar/reenviar a textura.
++    bool hasMipmaps = false;
+ };
+ 
+ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
+index 7c1a96d..e560728 100644
+--- a/src/fast/backends/gfx_opengl.cpp
++++ b/src/fast/backends/gfx_opengl.cpp
+@@ -587,6 +587,7 @@ GLuint GfxRenderingAPIOGL::NewTexture() {
+     textures[ret].samplerFilter = -1;
+     textures[ret].samplerWrapS = 0xFFFFFFFFu;
+     textures[ret].samplerWrapT = 0xFFFFFFFFu;
++    textures[ret].hasMipmaps = false; // OCARINA_MIPMAP_DEPTH
+     return ret;
+ }
+ 
+@@ -597,6 +598,7 @@ void GfxRenderingAPIOGL::DeleteTexture(uint32_t texID) {
+         textures[texID].samplerFilter = -1;
+         textures[texID].samplerWrapS = 0xFFFFFFFFu;
+         textures[texID].samplerWrapT = 0xFFFFFFFFu;
++        textures[texID].hasMipmaps = false; // OCARINA_MIPMAP_DEPTH
+     }
+ }
+ 
+@@ -615,8 +617,39 @@ void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
+ 
+ void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
+-    textures[mCurrentTextureIds[mCurrentTile]].width = width;
+-    textures[mCurrentTextureIds[mCurrentTile]].height = height;
++    TextureInfo& info = textures[mCurrentTextureIds[mCurrentTile]];
++    info.width = width;
++    info.height = height;
++    // OCARINA_MIPMAP_DEPTH: textura grande (HD dos mods, 256-1024px
++    // no lugar dos 32-64 originais) sem mipmap era amostrada de longe
++    // sempre no nivel cheio: cada fragmento pulava dezenas de texels,
++    // estourando o cache de textura da GPU (cena aberta a 2400x1080,
++    // ex.: Vila dos Kokiri com 36 mods). Gerar mipmaps uma vez no
++    // upload (cache de texturas) e amostrar o nivel certo de longe.
++    // Textura pequena (UI/original) nao muda. O filtro de perto
++    // (MAG) continua o de antes no SetSamplerParameters.
++    info.hasMipmaps = width >= 64 && height >= 64;
++    if (info.hasMipmaps) {
++        glGenerateMipmap(GL_TEXTURE_2D);
++        // Anisotropia ate 4x quando o aparelho suporta: chao/parede
++        // em angulo rasante (grama da Vila) amostra muito melhor.
++        // Constantes literais da EXT_texture_filter_anisotropic.
++        static float sMaxAniso = -1.0f;
++        if (sMaxAniso < 0.0f) {
++            sMaxAniso = 1.0f;
++            glGetFloatv(0x84FF, &sMaxAniso); // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
++            if (glGetError() != GL_NO_ERROR) {
++                sMaxAniso = 1.0f;
++            }
++        }
++        if (sMaxAniso > 1.0f) {
++            glTexParameterf(GL_TEXTURE_2D, 0x84FE, // GL_TEXTURE_MAX_ANISOTROPY_EXT
++                            sMaxAniso < 4.0f ? sMaxAniso : 4.0f);
++        }
++    }
++    // O MIN_FILTER pode precisar mudar com/sem mipmap: forcar o
++    // proximo SetSamplerParameters a reaplicar.
++    info.samplerFilter = -1;
+ }
+ 
+ #ifdef USE_OPENGLES
+@@ -642,10 +675,19 @@ void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint
+         mLastActiveTexture = tile;
+         glActiveTexture(GL_TEXTURE0 + tile);
+     }
+-    const GLint filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
++    TextureInfo& info = textures[mCurrentTextureIds[tile]];
++    // OCARINA_MIPMAP_DEPTH: de longe (minificacao) textura com
++    // mipmap usa LINEAR_MIPMAP_LINEAR mesmo no modo three-point (o
++    // shader continua fazendo o three-point por cima; de perto o
++    // MAG abaixo continua NEAREST, visual de perto igual). Sem
++    // mipmap ou com filtro pontual pedido pela display list, igual
++    // a antes.
++    const GLint filter = linear_filter && info.hasMipmaps
++                             ? GL_LINEAR_MIPMAP_LINEAR
++                             : (linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST);
++    const GLint magFilter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
+     const uint32_t wrapS = gfx_cm_to_opengl(cms);
+     const uint32_t wrapT = gfx_cm_to_opengl(cmt);
+-    TextureInfo& info = textures[mCurrentTextureIds[tile]];
+     info.filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
+     // OCARINA_GL_PERF: os 4 glTexParameteri eram repetidos mesmo com
+     // os mesmos valores (ex.: textura reimportada do cache, ou o
+@@ -659,7 +701,7 @@ void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint
+     info.samplerWrapS = wrapS;
+     info.samplerWrapT = wrapT;
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
+ }
+@@ -1249,6 +1291,23 @@ std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
+ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) {
+     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
+ 
++#ifdef USE_OPENGLES
++    // OCARINA_MIPMAP_DEPTH: no OpenGL ES a leitura de profundidade ja
++    // era compilada fora (glReadPixels DEPTH_STENCIL nao existe no
++    // ES): o caminho de varias coordenadas fazia blits de 1px do
++    // buffer de profundidade e devolvia zeros, e o de uma coordenada
++    // devolvia lixo nao inicializado. Os blits forcavam a GPU a
++    // resolver/sincronizar o frame anterior todo quadro de logica
++    // (sol + brilhos, Environment_GraphCallback), sem nenhum efeito
++    // visual. Devolver zero direto, igual ao resultado atual de
++    // varias coordenadas, sem tocar na GPU.
++    (void)fb_id;
++    for (const auto& coord : coordinates) {
++        res.emplace(coord, 0);
++    }
++    return res;
++#endif
++
+     FramebufferOGL& fb = mFrameBuffers[fb_id];
+ 
+     // When looking up one value and the framebuffer is single-sampled, we can read pixels directly

@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -1924,6 +1923,16 @@ public class LauncherActivity extends Activity {
                         + "escolheu. A baixa e a volta são suaves, "
                         + "sem corte seco.",
                 "gEnhancements.DynamicRenderDistance", 0);
+        // Resolucao dinamica (pedido do Cesar): no slowdown, durante
+        // a partida, desce um degrau por vez (200/150/100/75/50%),
+        // segura 30 segundos e tenta voltar ao que ele escolheu.
+        addCvarSwitch(gfxCard, "Resolução dinâmica",
+                "Se a velocidade do jogo cair, a resolução interna "
+                        + "desce um degrau por vez durante a partida "
+                        + "(200% → 150% → 100% → 75% → 50%), segura "
+                        + "30 segundos e depois tenta voltar ao que "
+                        + "você escolheu. Só desce no slowdown.",
+                "gEnhancements.DynamicResolution", 0);
         gfxCard.addView(spacer(8));
 
         // Vídeo de fundo do launcher (sem seletor de vídeo: vale o vídeo
@@ -1949,7 +1958,7 @@ public class LauncherActivity extends Activity {
                     // Personalizado na hora, como nas outras opcoes.
                     showSettings();
                 }));
-        boolean perfPanel = OcarinaData.prefs(this)
+        boolean perfPanel = OcarinaData.controlsPrefs(this)
                 .getBoolean(OcarinaData.PREF_PERF_PANEL, false);
         gfxCard.addView(switchInline("Painel de desempenho",
                 "FPS real, tempo de frame, velocidade do jogo (100% = "
@@ -1958,7 +1967,7 @@ public class LauncherActivity extends Activity {
                         + "Android sem root, então o painel mostra a API "
                         + "gráfica e a resolução em vez de inventar número.",
                 perfPanel,
-                checked -> OcarinaData.prefs(this).edit()
+                checked -> OcarinaData.controlsPrefs(this).edit()
                         .putBoolean(OcarinaData.PREF_PERF_PANEL, checked)
                         .apply()));
         root.addView(gfxCard);
@@ -1967,7 +1976,10 @@ public class LauncherActivity extends Activity {
         // ------------------------------------------------------ Controles
         // Controles touchscreen "Essencial Hyrule": as prefs são lidas pelo
         // overlay programático na tela do jogo (OcarinaTouchControls).
-        SharedPreferences prefs = OcarinaData.prefs(this);
+        // Arquivo próprio (controlsPrefs), não SharedPreferences: launcher
+        // e jogo são processos diferentes e a cópia em memória do
+        // SharedPreferences fazia a mudança daqui não valer no jogo.
+        OcarinaData.ControlsPrefs prefs = OcarinaData.controlsPrefs(this);
         LinearLayout visibilityCard = card();
         visibilityCard.addView(text("Controles touchscreen", 16, COLOR_GOLD, true));
         visibilityCard.addView(text("Automático: os botões e a engrenagem ⚙ "
@@ -2003,8 +2015,9 @@ public class LauncherActivity extends Activity {
         controlsCard.addView(text("Controles", 16, COLOR_GOLD, true));
         controlsCard.addView(text("Espada, ação contextual, mira, escudo e itens sob o "
                 + "polegar; arrastar a tela gira a câmera. A edição do layout "
-                + "fica aqui nas Configurações (ou na engrenagem ⚙ do jogo) — "
-                + "na gameplay não há botão de editar nem de ocultar.",
+                + "fica aqui nas Configurações, sem entrar no jogo (ou na "
+                + "engrenagem ⚙ do jogo) — na gameplay não há botão de "
+                + "editar nem de ocultar.",
                 12, COLOR_MUTED, false));
         controlsCard.addView(spacer(8));
 
@@ -2071,10 +2084,11 @@ public class LauncherActivity extends Activity {
         controlsCard.addView(spacer(4));
 
         Button editLayout = smallButton("Editar layout dos controles");
-        editLayout.setOnClickListener(v -> {
-            prefs.edit().putBoolean(OcarinaData.PREF_EDIT_ON_START, true).apply();
-            startGame();
-        });
+        // Editor direto do launcher, sem iniciar o jogo: mesma tela de
+        // edição do jogo (OcarinaTouchControls) sobre fundo neutro,
+        // salvando nas mesmas preferências que o jogo lê.
+        editLayout.setOnClickListener(v -> startActivity(
+                new Intent(this, ControlsEditorActivity.class)));
         controlsCard.addView(editLayout);
         Button restoreLayout = smallButton("Restaurar layout padrão");
         restoreLayout.setOnClickListener(v -> {
@@ -2433,7 +2447,7 @@ public class LauncherActivity extends Activity {
     private void addControlsSeekBar(LinearLayout card, String title, String unit,
                                     String prefKey, int defaultValue,
                                     int minValue, int maxValue) {
-        SharedPreferences prefs = OcarinaData.prefs(this);
+        OcarinaData.ControlsPrefs prefs = OcarinaData.controlsPrefs(this);
         int current = Math.max(minValue, Math.min(maxValue,
                 prefs.getInt(prefKey, defaultValue)));
         TextView label = text(title + ": " + current + unit, 14, COLOR_TEXT, true);

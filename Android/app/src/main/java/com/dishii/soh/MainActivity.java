@@ -1343,7 +1343,24 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     // Callbacks nativos existentes: assinaturas preservadas (JNI).
 
     public void setTouchControlsDisabledFromNative(boolean disabled) {
-        preferences.edit().putBoolean(PREF_TOUCH_CONTROLS_DISABLED, disabled)
+        // O motor chama isto a cada abertura (sincroniza o CVar antigo
+        // TouchControls.Disabled do menu interno). Se a visibilidade já
+        // foi escolhida no launcher/editor, ela manda: sem esta guarda
+        // a sincronização apagava o "Mostrar" escolhido lá. Só vale
+        // como migração quando ainda não há escolha gravada.
+        // controlsPrefs (arquivo próprio): SharedPreferences entre o
+        // launcher e o processo ":game" não enxerga a mudança do outro.
+        if (OcarinaData.controlsPrefs(this)
+                .contains(OcarinaData.PREF_CONTROLS_VISIBILITY)) {
+            runOnUiThread(() -> {
+                if (touchControls != null) {
+                    touchControls.refreshFromPrefs();
+                }
+            });
+            return;
+        }
+        OcarinaData.controlsPrefs(this).edit()
+                .putBoolean(PREF_TOUCH_CONTROLS_DISABLED, disabled)
                 .putInt(OcarinaData.PREF_CONTROLS_VISIBILITY, disabled
                         ? OcarinaData.CONTROLS_VISIBILITY_HIDE
                         : OcarinaData.CONTROLS_VISIBILITY_AUTO)
@@ -1359,12 +1376,30 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
         // Layout ABXY/BAYX/GameCube não existe mais (botões são funções do
         // jogo, não um controle desenhado). Aceita e guarda a pref para não
         // quebrar o JNI nem perder o valor gravado pelo motor.
-        preferences.edit().putInt(PREF_TOUCH_FACE_BUTTON_LAYOUT, layout).apply();
+        OcarinaData.controlsPrefs(this).edit()
+                .putInt(PREF_TOUCH_FACE_BUTTON_LAYOUT, layout).apply();
     }
 
     public void setTouchLeftStickFloatingFromNative(boolean floating) {
-        // Migra para o modo do analógico novo: flutuante -> 0, fixo -> 1.
-        preferences.edit()
+        // Causa do "troquei de fixo para invisível no launcher e no
+        // jogo voltou fixo": o motor chama isto a cada abertura
+        // (SohMenuSettings sincroniza o CVar antigo
+        // TouchControls.FloatingLeftStick, que só conhece
+        // flutuante/fixo) e a escrita abaixo sobrescrevia o modo
+        // escolhido no launcher/editor — invisível (2) virava fixo
+        // (1) ou flutuante (0). Se já há modo gravado, ele manda e a
+        // sincronização antiga é ignorada; só vale como migração
+        // quando ainda não há escolha (flutuante -> 0, fixo -> 1).
+        if (OcarinaData.controlsPrefs(this)
+                .contains(OcarinaData.PREF_STICK_MODE)) {
+            runOnUiThread(() -> {
+                if (touchControls != null) {
+                    touchControls.refreshFromPrefs();
+                }
+            });
+            return;
+        }
+        OcarinaData.controlsPrefs(this).edit()
                 .putBoolean(PREF_TOUCH_LEFT_STICK_FLOATING, floating)
                 .putInt(OcarinaData.PREF_STICK_MODE, floating
                         ? OcarinaData.STICK_MODE_FLOATING
@@ -1397,7 +1432,7 @@ public class MainActivity extends SDLActivity implements OcarinaTouchControls.Ho
     public void startRumble(int lowIntensity, int highIntensity) {
         // Vibração do controle físico pode ser desligada nas
         // configurações do controle (launcher ou Start+Select).
-        if (!OcarinaData.prefs(this)
+        if (!OcarinaData.controlsPrefs(this)
                 .getBoolean(OcarinaData.PREF_GAMEPAD_RUMBLE, true)) {
             return;
         }

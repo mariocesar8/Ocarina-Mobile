@@ -1,7 +1,6 @@
 package com.dishii.soh;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -80,8 +79,9 @@ import java.util.Map;
  * de ocultar nem de editar na tela — edição só pelas Configurações do
  * launcher ou pela engrenagem ⚙ (mini-painel: áudio, editar controles,
  * voltar ao menu), e ocultar é opção nas Configurações (Mostrar /
- * Automático com gamepad / Ocultar). Tudo em
- * SharedPreferences (constantes em {@link OcarinaData}); o layout customizado
+ * Automático com gamepad / Ocultar). Tudo no arquivo próprio das
+ * preferências de controles ({@link OcarinaData#controlsPrefs}, porque
+ * launcher e jogo são processos diferentes); o layout customizado
  * é JSON {id:[xFrac,yFrac,scale]} com centros em fração da tela.
  *
  * Todo o toque é tratado aqui (multitouch por pointerId): os botões são
@@ -604,6 +604,10 @@ public class OcarinaTouchControls extends FrameLayout {
     private boolean gearPanelOpen;
     private boolean aiming; // 1ª pessoa: apenas informativo (gesto igual)
     private boolean editMode;
+    // Editor fora do jogo (ControlsEditorActivity, direto do launcher):
+    // ao concluir, quem hospeda a tela fecha e volta ao launcher. No
+    // jogo fica null e o editor da engrenagem se comporta como sempre.
+    private Runnable onEditFinished;
     private String selectedId;
     private int actionLabel = ACTION_LABEL_DEFAULT;
 
@@ -666,14 +670,6 @@ public class OcarinaTouchControls extends FrameLayout {
         buildEditBar(context);
         buildGearPanel(context);
         refreshFromPrefs();
-
-        // "Editar layout no jogo" (launcher): consome a pref e já abre o
-        // editor assim que o overlay tiver tamanho.
-        SharedPreferences prefs = OcarinaData.prefs(context);
-        if (prefs.getBoolean(OcarinaData.PREF_EDIT_ON_START, false)) {
-            prefs.edit().putBoolean(OcarinaData.PREF_EDIT_ON_START, false).apply();
-            post(this::enterEditMode);
-        }
     }
 
     private float dp(float value) {
@@ -708,7 +704,7 @@ public class OcarinaTouchControls extends FrameLayout {
             // Não sobrescrever escolhas ainda não salvas do editor.
             return;
         }
-        SharedPreferences prefs = OcarinaData.prefs(getContext());
+        OcarinaData.ControlsPrefs prefs = OcarinaData.controlsPrefs(getContext());
         theme = prefs.getInt(OcarinaData.PREF_CONTROLS_THEME,
                 OcarinaData.CONTROLS_THEME_ZELDA) == OcarinaData.CONTROLS_THEME_N64
                 ? OcarinaData.CONTROLS_THEME_N64 : OcarinaData.CONTROLS_THEME_ZELDA;
@@ -749,7 +745,7 @@ public class OcarinaTouchControls extends FrameLayout {
         refreshAllVisuals();
     }
 
-    private void loadLayout(SharedPreferences prefs) {
+    private void loadLayout(OcarinaData.ControlsPrefs prefs) {
         // Começa do padrão; o JSON customizado sobrescreve o que tiver.
         for (BtnView button : buttons) {
             button.xFrac = button.def.defX;
@@ -827,7 +823,7 @@ public class OcarinaTouchControls extends FrameLayout {
             }
             root.put(STICK_ID, new JSONArray()
                     .put(stickXFrac).put(stickYFrac).put(stickScale));
-            OcarinaData.prefs(getContext()).edit()
+            OcarinaData.controlsPrefs(getContext()).edit()
                     .putString(OcarinaData.PREF_LAYOUT_V1, root.toString())
                     .putInt(OcarinaData.PREF_CONTROLS_THEME, theme)
                     .putInt(OcarinaData.PREF_STICK_MODE, stickMode)
@@ -842,7 +838,7 @@ public class OcarinaTouchControls extends FrameLayout {
     }
 
     private void restoreDefaultLayout() {
-        OcarinaData.prefs(getContext()).edit()
+        OcarinaData.controlsPrefs(getContext()).edit()
                 .remove(OcarinaData.PREF_LAYOUT_V1).apply();
         for (BtnView button : buttons) {
             button.xFrac = button.def.defX;
@@ -1186,7 +1182,7 @@ public class OcarinaTouchControls extends FrameLayout {
     public void setControlsDisabled(boolean disabled) {
         visibilityMode = disabled ? OcarinaData.CONTROLS_VISIBILITY_HIDE
                 : OcarinaData.CONTROLS_VISIBILITY_AUTO;
-        OcarinaData.prefs(getContext()).edit()
+        OcarinaData.controlsPrefs(getContext()).edit()
                 .putInt(OcarinaData.PREF_CONTROLS_VISIBILITY, visibilityMode)
                 .putBoolean(OcarinaData.PREF_TOUCH_CONTROLS_DISABLED, disabled)
                 .apply();
@@ -1784,6 +1780,33 @@ public class OcarinaTouchControls extends FrameLayout {
         applyVisibility();
         layoutButtons();
         refreshAllVisuals();
+        if (onEditFinished != null) {
+            onEditFinished.run();
+        }
+    }
+
+    /**
+     * Editor hospedado fora do jogo (launcher): chamado ao concluir
+     * (botão Concluir ou voltar), já com o layout salvo.
+     */
+    public void setOnEditFinished(Runnable listener) {
+        this.onEditFinished = listener;
+    }
+
+    /** Concluir a edição salvando (voltar no editor do launcher). */
+    public void finishEditing() {
+        if (editMode) {
+            exitEditMode(true);
+        } else if (onEditFinished != null) {
+            onEditFinished.run();
+        }
+    }
+
+    /** Salva o estado atual do editor sem sair dele (ex.: ao pausar). */
+    public void saveLayoutIfEditing() {
+        if (editMode) {
+            saveLayout();
+        }
     }
 
     // ------------------------------------------------------- Mini-painel ⚙
