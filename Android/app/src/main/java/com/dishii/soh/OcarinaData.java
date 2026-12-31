@@ -890,7 +890,7 @@ public final class OcarinaData {
 
     public static boolean setGraphicsBackend(Context context, int backendId) {
         return setConfigIntAndString(context, "Window.Backend.Id", backendId,
-                "Window.Backend.Name", name);
+                "Window.Backend.Name", "OpenGL");
     }
 
     // ------------------------------------- Abertura do jogo (um toque só)
